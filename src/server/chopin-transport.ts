@@ -1,29 +1,35 @@
-/* Chopin outbox transport (full-dress): the A2 dispatcher interface over
- * chopin's MCP surface.
+/* Chopin outbox transport: the A2 dispatcher interface over chopin's MCP
+ * surface — upstream's `answer_decision`.
  *
  * EXACT-PAYLOAD RULE (outbox.ts): the op's persisted payload is sent verbatim
  * — `payload.tool` names the MCP tool, `payload.arguments` is forwarded
  * untouched. Nothing is re-derived from a fresh read; if the target moved,
  * the receiver's typed refusal is the honest outcome.
  *
- * CONFIRMATION CONTRACT (review round 1, P1-3): a settle is confirmed only
- * on a 2xx response whose JSON-RPC result matches the call id, carries no
- * error indication, and includes chopin's settled fields (choices, by, at)
- * with choices matching the persisted answer. `state` strings alone never
- * confirm — both genuine settles and B4 replays carry the full settle.
+ * CONFIRMATION CONTRACT (review round 1, P1-3; restated for upstream's
+ * result): a settle is confirmed only on a 2xx response whose JSON-RPC
+ * result matches the call id, carries no error indication, and carries
+ * chopin's settled result: `status: "answered"`, a `replayed` flag, and a
+ * `decision` whose `settled` block names who settled (`by`), when (`at`,
+ * epoch seconds), and exactly the persisted option ids. Chopin states the
+ * resolver and the commit time twice — beside the result and inside the
+ * settle — and names the decision twice; both copies must agree. A `status`
+ * string alone never confirms.
  *
  * OUTCOME MAPPING (unknown stays unknown; review round 1, P1-2):
  *  - recoverable conditions (paused, implementation-active,
- *    draft-in-progress, state-diverged) → unknown: chopin checks
- *    implementation-active and paused BEFORE B4 replay, so a lost response
- *    followed by such a refusal must stay resumable, never failed
+ *    draft-in-progress, state-diverged, stale, document-unavailable) →
+ *    unknown. Chopin answers an exact retry from its invocation ledger
+ *    before any of these checks, and none of them is evidence that the
+ *    answer can never land.
  *  - unrepairable, explicit terminal evidence (idempotency-conflict,
- *    unknown-decision, not-allowed, resolved-with-message, archived) → failed
+ *    unknown-decision, already-settled, invalid-answer, repository-forbidden,
+ *    document-archived) → failed
  *  - uninterpreted receiver responses (unrecognized codes, unparseable
  *    text, RPC errors, 5xx, malformed bodies) → unknown, never fabricated
  *  - transport loss → unknown with a FIXED diagnostic (never the exception
  *    text: a malformed bearer once leaked through Headers' error message
- *    into the persisted result, review round 1, P1-1)
+ *    into the persisted result)
  */
 import { readFileSync } from 'node:fs'
 import type { OutboxDispatcher, OutboxDispatchOutcome } from './outbox'
@@ -68,13 +74,80 @@ export function isValidBearerToken(value: string): boolean {
 }
 
 type McpCallResult = {
-  /** Presence-checked (review round 3, P1): a JSON-RPC error member at all —
-   * even explicit `null` beside a result — makes the envelope malformed. */
+  /** Presence-checked: a JSON-RPC error member at all — even explicit
+   * `null` beside a result — makes the envelope malformed. */
   error?: unknown
   result?: {
     isError?: unknown
-    structuredContent?: { state?: string, code?: unknown, message?: unknown, settled?: unknown, [key: string]: unknown }
+    structuredContent?: unknown
     content?: unknown
+  }
+}
+
+/** The `settled` block of a decision, as one witness states it. */
+type SettledBlock = { optionIds?: unknown, by?: unknown, at?: unknown }
+
+type RefusalClaim = {
+  source: 'structured' | 'text'
+  kind: 'refusal'
+  code: string
+  message?: string
+  /** What chopin reports beside a refusal of an open decision: the status
+   * it is in, and once settled, who settled it. Bounded on the way in. */
+  status?: string
+  resolver?: string
+  /** The revision a `stale` refusal names. */
+  currentRevision?: number
+}
+
+type SettleClaim = {
+  source: 'structured' | 'text'
+  kind: 'settle'
+  /** Chopin's `replayed` flag; absent when a witness does not supply it. */
+  replayed?: boolean
+  settled?: SettledBlock
+  /** A settle field that is present on this witness but malformed. */
+  malformed?: true
+}
+
+type Claim = RefusalClaim | SettleClaim
+
+function plain(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Whether an object is a settle CLAIM at all. Chopin marks a settle with
+ * `status: "answered"`, never beside a `code`. A refusal may describe the
+ * decision's status (`{ code: "already-settled", status: "answered" }`) but
+ * never carries the result's `replayed` flag or `decision`, so a status
+ * beside a code counts as a settle only when those fields are there too. A
+ * bare status is a settle claim without evidence: it is classified
+ * unverifiable rather than ignored. */
+function isSettleClaim(value: Record<string, unknown>): boolean {
+  if (value.status !== 'answered') return false
+  if (typeof value.code === 'string') return 'replayed' in value || 'decision' in value
+  return true
+}
+
+/** A refusal as one witness states it. Receiver-supplied text is bounded on
+ * the way in — it is persisted inside diagnostics. */
+function refusalOf(source: RefusalClaim['source'], value: Record<string, unknown>): RefusalClaim {
+  const words = (field: unknown, max: number): string | undefined =>
+    typeof field === 'string' && field.length > 0 ? field.slice(0, max) : undefined
+  const message = words(value.message, 200)
+  const status = words(value.status, 64)
+  const resolver = words(value.resolver, 128)
+  const currentRevision = value.currentRevision
+  return {
+    source,
+    kind: 'refusal',
+    code: value.code as string,
+    ...(message !== undefined ? { message } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(resolver !== undefined ? { resolver } : {}),
+    ...(Number.isSafeInteger(currentRevision) && (currentRevision as number) >= 0
+      ? { currentRevision: currentRevision as number }
+      : {}),
   }
 }
 
@@ -140,26 +213,25 @@ async function chopinToolCall(
 /** Whether the response carries a genuine settle: JSON-RPC 2.0 success for
  * the tools/call id on a 2xx response, an absent error member (even
  * explicit `null` — review round 3, P1), no error indication, no refusal
- * claim beside the settle (round 3, P1), malformed-free settled
- * attribution (round 4, P2: a nonblank actor and a timestamp in chopin's
- * emitted ISO-with-milliseconds format — `by: " "` / `at: "yesterday"` are
- * not evidence), and `choices` equal to the persisted answer. Any
- * RECOGNIZED settle state (`answered`/`replayed`) is verified here even
- * when incomplete, so its failure mode gets the precise
- * unverifiable-settle detail instead of the generic fallthrough. Bodies
- * with no recognized settle state return undefined and fall through to the
+ * claim beside the settle (a settlement and a refusal in one object
+ * contradict), and a settle whose every field is present, well-typed, and
+ * agreeing with its own second copy (round 4, P2: a nonblank actor and a
+ * count of seconds chopin actually emits — `by: " "` / `at: "yesterday"`
+ * are not evidence; resolver, commit time and decision each stated twice)
+ * with `optionIds` equal to the persisted answer. Any recognized settle
+ * claim is verified even when incomplete, so its failure mode gets the
+ * precise unverifiable-settle detail instead of the generic fallthrough.
+ * Bodies with no settle claim return undefined and fall through to the
  * refusal mapping. */
 function genuineSettle(
   http: number,
   body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined,
   expectedOptionIds: readonly string[],
-): { confirmed: true, result: unknown } | { rejected: string } | undefined {
-  const structured = body?.result?.structuredContent as
-    | { state?: string, settled?: unknown, code?: unknown, [key: string]: unknown }
-    | undefined
-  const state = structured?.state
-  if (state !== 'answered' && state !== 'replayed') return undefined
-  const rejected = (detail: string) => ({ rejected: `unverifiable ${state} — ${detail}` })
+): { confirmed: true, result: Record<string, unknown> } | { rejected: string } | undefined {
+  const raw = body?.result?.structuredContent
+  const structured = plain(raw) ? raw : undefined
+  if (!structured || !isSettleClaim(structured)) return undefined
+  const rejected = (detail: string) => ({ rejected: `unverifiable answered — ${detail}` })
   if (http < 200 || http >= 300) {
     return rejected(`settle evidence arrived on a non-2xx response (HTTP ${http})`)
   }
@@ -172,41 +244,53 @@ function genuineSettle(
   if (body!.result?.isError !== undefined && body!.result.isError !== false) {
     return rejected('settle evidence arrived inside an error indication')
   }
-  if (typeof structured!.code === 'string') {
+  if (typeof structured.code === 'string') {
     return rejected('settle evidence claims both settlement and refusal')
   }
-  const settled = structured!.settled as { choices?: unknown, by?: unknown, at?: unknown } | undefined
-  // The timestamp check is format AND round-trip (review round 5, P2):
-  // `2026-02-31T00:00:00.000Z` is format-shaped but calendar-impossible,
-  // and JavaScript would silently normalize it — chopin's toISOString
-  // emission always round-trips exactly.
-  const atTime = typeof settled?.at === 'string' ? new Date(settled.at) : undefined
-  if (
-    !settled || typeof settled !== 'object'
-    || !Array.isArray(settled.choices) || settled.choices.length === 0
-    || typeof settled.by !== 'string' || settled.by.trim().length === 0
-    || typeof settled.at !== 'string'
-    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(settled.at)
-    || atTime === undefined || Number.isNaN(atTime.getTime()) || atTime.toISOString() !== settled.at
-  ) {
+  if (typeof structured.replayed !== 'boolean') {
+    return rejected('settle evidence carries no replay flag')
+  }
+  const decision = plain(structured.decision) ? structured.decision : undefined
+  const settled = decision !== undefined && plain(decision.settled) ? decision.settled : undefined
+  if (!decision || !plain(settled)) {
     return rejected('settle evidence lacks a verifiable actor or timestamp')
   }
-  const choices = settled.choices as unknown[]
+  const { by, at } = settled
+  // A count of epoch seconds (review round 5, P2 asked for a timestamp that
+  // round-trips; a count cannot be calendar-impossible, so it is verified as
+  // an integer — a fraction, zero, or a count stated as text is not a time
+  // chopin emits).
+  if (typeof by !== 'string' || by.trim().length === 0 || typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) {
+    return rejected('settle evidence lacks a verifiable actor or timestamp')
+  }
+  if (structured.decisionId !== decision.id) {
+    return rejected('settle evidence names two different decisions')
+  }
+  if (structured.resolver !== by) {
+    return rejected('settle evidence names two different resolvers')
+  }
+  if (structured.committedAt !== at) {
+    return rejected('settle evidence carries two different commit times')
+  }
+  const optionIds = settled.optionIds
+  if (!Array.isArray(optionIds) || optionIds.length === 0) {
+    return rejected('settle evidence lacks the chosen options')
+  }
   // EXACT SET MEMBERSHIP (review round 9, P1): option ids must be unique
   // and match the persisted answer as a set — one-way membership let
   // `["A","A"]` stand in for `["A","B"]` (equal lengths, both expected ids
   // present).
-  const choiceSet = new Set(choices)
+  const optionSet = new Set(optionIds)
   const expectedSet = new Set(expectedOptionIds)
-  // The PERSISTED ids must be unique too (review round 10, P1): a
-  // malformed request like optionIds ["A","A"] loses its duplicate to the
-  // Set — requiring expectedSet.size to match the array length keeps a
-  // deduped `["A"]` from confirming against it.
-  const matches = choiceSet.size === choices.length
+  // The PERSISTED ids must be unique too (review round 10, P1): a malformed
+  // request like optionIds ["A","A"] loses its duplicate to the Set —
+  // requiring expectedSet.size to match the array length keeps a deduped
+  // `["A"]` from confirming against it.
+  const matches = optionSet.size === optionIds.length
     && expectedSet.size === expectedOptionIds.length
-    && choiceSet.size === expectedSet.size
-    && [...choiceSet].every(id => typeof id === 'string' && expectedSet.has(id))
-  if (!matches) return rejected('settle choices differ from the persisted answer')
+    && optionSet.size === expectedSet.size
+    && [...optionSet].every(id => typeof id === 'string' && expectedSet.has(id))
+  if (!matches) return rejected('settle option ids differ from the persisted answer')
   return { confirmed: true, result: structured }
 }
 
@@ -216,51 +300,62 @@ function genuineSettle(
  * independent witness for contradiction checks — and beyond the pinned
  * shape, a second text block with a DIFFERENT recognized claim is
  * contradictory evidence too. A single object claiming both settlement and
- * refusal (code beside state) contributes BOTH claims, so the pairwise
- * comparison catches it. A `settled` member that is PRESENT but not a
- * plain object (null, string, number, array) marks the claim
- * settledMalformed (review round 7, P2) — omitted `settled` stays clean.
+ * refusal (a settle's fields beside a code) contributes BOTH claims, so the
+ * pairwise comparison catches it. A `decision` or `settled` member that is
+ * PRESENT but not a plain object (null, string, number, array) marks the
+ * claim malformed (review round 7, P2) — omitted members stay clean.
  * Ordinary prose and non-JSON blocks contribute nothing. */
-function textClaims(body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined, cap: number):
-  { claims: Array<{ source: 'text', kind: 'refusal', code: string, message?: string } | { source: 'text', kind: 'settle', state: string, settled?: { choices?: unknown, by?: unknown, at?: unknown }, settledMalformed?: true }>, overflow: boolean } {
+function textClaims(
+  body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined,
+  cap: number,
+): { claims: Claim[], overflow: boolean } {
   const content = body?.result?.content
   if (!Array.isArray(content)) return { claims: [], overflow: false }
-  const claims: Array<{ source: 'text', kind: 'refusal', code: string, message?: string } | { source: 'text', kind: 'settle', state: string, settled?: { choices?: unknown, by?: unknown, at?: unknown }, settledMalformed?: true }> = []
+  const claims: Claim[] = []
   for (const part of content) {
     if (part?.type !== 'text' || typeof part.text !== 'string') continue
     // CAP-AWARE ADMISSION (review round 10, P2): overflow fires when a
     // recognized claim would EXCEED the ceiling — ordinary prose and
     // non-JSON blocks consume no budget, so trailing prose cannot flip an
     // outcome that 32 agreeing claims already earned. A block contributing
-    // two claims (code beside state) can push the admission past the cap,
-    // and that too is overflow.
-    let parsed: Record<string, unknown>
+    // two claims (a settle beside a code) can push the admission past the
+    // cap, and that too is overflow.
+    let parsed: unknown
     try {
-      parsed = JSON.parse(part.text) as Record<string, unknown>
+      parsed = JSON.parse(part.text)
     } catch {
       continue
     }
     // JSON documents can be null or primitive ("null", "5", "\"prose\"") —
-    // JSON.parse accepts all of them, and reading claim fields off such a
-    // value throws. Such a block carries no claim (review round 11, P2): a
-    // valid settlement beside it must still confirm, not crash collection
-    // into a misleading "unreachable".
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-    const pushes: Array<{ source: 'text', kind: 'refusal', code: string, message?: string } | { source: 'text', kind: 'settle', state: string, settled?: { choices?: unknown, by?: unknown, at?: unknown }, settledMalformed?: true }> = []
-    // One object claiming both settlement and refusal (code beside state)
-    // contributes both claims — the pairwise comparison below treats it
-    // as contradictory evidence whatever the structured side says.
-    if (typeof parsed.code === 'string') {
-      pushes.push({ source: 'text', kind: 'refusal', code: parsed.code, ...(typeof parsed.message === 'string' ? { message: parsed.message } : {}) })
-    }
-    if (parsed.state === 'answered' || parsed.state === 'replayed') {
-      if (parsed.settled === undefined) {
-        pushes.push({ source: 'text', kind: 'settle', state: parsed.state })
-      } else if (parsed.settled !== null && typeof parsed.settled === 'object' && !Array.isArray(parsed.settled)) {
-        pushes.push({ source: 'text', kind: 'settle', state: parsed.state, settled: parsed.settled as { choices?: unknown, by?: unknown, at?: unknown } })
-      } else {
-        pushes.push({ source: 'text', kind: 'settle', state: parsed.state, settledMalformed: true })
-      }
+    // reading claim fields off such a value throws, and such a block carries
+    // no claim (review round 11, P2): a valid settlement beside it must
+    // still confirm.
+    if (!plain(parsed)) continue
+    const pushes: Claim[] = []
+    // One object claiming both settlement and refusal contributes both
+    // claims — the pairwise comparison below treats it as contradictory
+    // evidence whatever the structured side says.
+    if (typeof parsed.code === 'string') pushes.push(refusalOf('text', parsed))
+    if (isSettleClaim(parsed)) {
+      const decision = parsed.decision
+      let settled: SettledBlock | undefined
+      let malformed: true | undefined
+      if (decision === undefined) {
+        // A settle with no `decision` supplies no attribution.
+      } else if (plain(decision)) {
+        if (decision.settled === undefined) {
+          // A decision with no `settled` member supplies no attribution.
+        } else if (plain(decision.settled)) settled = decision.settled
+        else malformed = true
+      } else malformed = true
+      if (parsed.replayed !== undefined && typeof parsed.replayed !== 'boolean') malformed = true
+      pushes.push({
+        source: 'text',
+        kind: 'settle',
+        ...(typeof parsed.replayed === 'boolean' ? { replayed: parsed.replayed } : {}),
+        ...(settled ? { settled } : {}),
+        ...(malformed ? { malformed } : {}),
+      })
     }
     for (const push of pushes) {
       if (claims.length >= cap) return { claims, overflow: true }
@@ -272,27 +367,24 @@ function textClaims(body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) 
 
 /** Whether two settlement witnesses contradict. SYMMETRIC and
  * supply-aware (review round 8, P2): each side's supplied fields must be
- * well-typed, and values are compared only where BOTH witnesses supply
- * the field — a text settle omitting choices does not disagree with a
- * structured settle's choices. Omitted fields add no claim; present-but-
- * malformed fields (`choices: "B"`, `by: 17`, `at: null`) contradict. */
-function textSettleContradicts(
-  a: { choices?: unknown, by?: unknown, at?: unknown },
-  b: { choices?: unknown, by?: unknown, at?: unknown },
-): boolean {
+ * well-typed, and values are compared only where BOTH witnesses supply the
+ * field — a text settle omitting option ids does not disagree with a
+ * structured settle's. Omitted fields add no claim; present-but-malformed
+ * fields (`optionIds: "B"`, `by: 17`, `at: null`) contradict. */
+function textSettleContradicts(a: SettledBlock, b: SettledBlock): boolean {
   for (const side of [a, b]) {
-    if (side.choices !== undefined && !Array.isArray(side.choices)) return true
+    if (side.optionIds !== undefined && !Array.isArray(side.optionIds)) return true
     if (side.by !== undefined && typeof side.by !== 'string') return true
-    if (side.at !== undefined && typeof side.at !== 'string') return true
+    if (side.at !== undefined && typeof side.at !== 'number') return true
   }
-  if (Array.isArray(a.choices) && Array.isArray(b.choices)) {
+  if (Array.isArray(a.optionIds) && Array.isArray(b.optionIds)) {
     // EXACT SET MEMBERSHIP, both directions (review round 9, P1): unique
     // option ids on each side, equal sets across witnesses — `["A","A"]`
     // does not stand in for `["A","B"]`, while `["B","A"]` agrees with
     // `["A","B"]`.
-    const setA = new Set(a.choices)
-    const setB = new Set(b.choices)
-    if (setA.size !== a.choices.length || setB.size !== b.choices.length) return true
+    const setA = new Set(a.optionIds)
+    const setB = new Set(b.optionIds)
+    if (setA.size !== a.optionIds.length || setB.size !== b.optionIds.length) return true
     if (setA.size !== setB.size) return true
     for (const id of setA) if (!setB.has(id)) return true
   }
@@ -327,32 +419,33 @@ export function mapChopinOutcome(
   if ('error' in body) return { kind: 'unknown', detail: 'chopin response carried an error envelope' }
   const settle = genuineSettle(http, body, expectedOptionIds)
   if (settle && !('confirmed' in settle)) {
-    // The structured settle state was recognized and failed verification:
+    // The structured settle claim was recognized and failed verification:
     // the outcome is unknown with the precise reason, whatever the text
     // blocks claim — they cannot rescue evidence that failed its checks.
     return { kind: 'unknown', detail: settle.rejected }
   }
-  const structured = body.result?.structuredContent
+  const raw = body.result?.structuredContent
+  const structured = plain(raw) ? raw : undefined
   const structuredCode = typeof structured?.code === 'string' ? structured.code : undefined
-  const structuredMessage = typeof structured?.message === 'string' ? structured.message : undefined
   // ONE CLAIM LIST (review round 7, P1): the structured side's verified
   // settle, the structured side's refusal (under isError), and EVERY
-  // recognized text claim — compared against each other pairwise before
-  // any outcome is selected. Kinds disagreeing, refusal codes disagreeing,
-  // settlement states disagreeing, malformed settled fields on any
-  // witness, and witness attribution disagreeing are all the same thing:
-  // contradictory evidence — unknown, never confirmed and never failed,
-  // in any order.
-  const claims: Array<
-    | { source: 'structured' | 'text', kind: 'settle', state: string, settled?: { choices?: unknown, by?: unknown, at?: unknown }, settledMalformed?: true }
-    | { source: 'structured' | 'text', kind: 'refusal', code: string, message?: string }
-  > = []
+  // recognized text claim — compared against each other pairwise before any
+  // outcome is selected. Kinds disagreeing, refusal codes disagreeing,
+  // settlement states disagreeing, malformed settle fields on any witness,
+  // and witness attribution disagreeing are all the same thing:
+  // contradictory evidence — unknown, never confirmed and never failed, in
+  // any order.
+  const claims: Claim[] = []
   if (settle?.confirmed) {
-    const settleResult = settle.result as { state: string, settled?: { choices: unknown[], by?: unknown, at?: unknown } }
-    claims.push({ source: 'structured', kind: 'settle', state: settleResult.state, settled: settleResult.settled })
+    claims.push({
+      source: 'structured',
+      kind: 'settle',
+      replayed: settle.result.replayed as boolean,
+      settled: (settle.result.decision as Record<string, unknown>).settled as SettledBlock,
+    })
   }
-  if (body.result?.isError === true && structuredCode !== undefined) {
-    claims.push({ source: 'structured', kind: 'refusal', code: structuredCode, ...(structuredMessage !== undefined ? { message: structuredMessage } : {}) })
+  if (body.result?.isError === true && structuredCode !== undefined && structured) {
+    claims.push(refusalOf('structured', structured))
   }
   // CAP-AWARE COLLECTION (review round 9, P2): textClaims stops the moment
   // the ceiling is reached and reports overflow — the verdict lands at the
@@ -369,21 +462,25 @@ export function mapChopinOutcome(
         return { kind: 'unknown', detail: 'contradictory settlement and refusal evidence in one response' }
       }
       if (a.kind === 'refusal') {
-        // b.kind === 'refusal' by the kind equality above.
-        if (b.kind === 'refusal' && b.code !== a.code) {
+        // b is a refusal by the kind equality above.
+        const other = b as RefusalClaim
+        if (other.code !== a.code) {
           return { kind: 'unknown', detail: 'contradictory refusal evidence in one response' }
         }
         continue
       }
       // Both settle claims.
-      if (b.kind !== 'settle') continue
-      if (a.state !== b.state) {
-        return { kind: 'unknown', detail: `contradictory settlement state: ${a.source} claims ${a.state} vs ${b.source} claims ${b.state}` }
+      const other = b as SettleClaim
+      if (a.replayed !== undefined && other.replayed !== undefined && a.replayed !== other.replayed) {
+        return {
+          kind: 'unknown',
+          detail: `contradictory settlement state: ${a.source} claims replayed ${a.replayed} vs ${other.source} claims replayed ${other.replayed}`,
+        }
       }
-      if (a.settledMalformed || b.settledMalformed) {
+      if (a.malformed || other.malformed) {
         return { kind: 'unknown', detail: 'contradictory settle attribution: a witness carried malformed settled fields' }
       }
-      if (a.settled && b.settled && textSettleContradicts(a.settled, b.settled)) {
+      if (a.settled && other.settled && textSettleContradicts(a.settled, other.settled)) {
         return { kind: 'unknown', detail: 'contradictory settle attribution between witnesses' }
       }
     }
@@ -404,33 +501,42 @@ export function mapChopinOutcome(
       ? 'chopin error response carried no interpretable refusal'
       : 'chopin response carried neither a settle nor a typed refusal' }
   }
-  const message = typeof refusalClaim.message === 'string' ? refusalClaim.message.slice(0, 200) : undefined
+  const message = typeof refusalClaim.message === 'string' ? refusalClaim.message : undefined
+  const withMessage = message ? ` — ${message}` : ''
   switch (refusalClaim.code) {
-    // Recoverable: the condition can clear, and chopin evaluates some of
-    // these BEFORE its idempotency replay — a committed answer behind one
-    // of these must stay resumable, never failed.
+    // Recoverable: the condition can clear (an implementation ends, a
+    // pause lifts, a collaborator's unsaved edit is saved or dropped,
+    // another submit finishes), and a decision whose open entry has gone
+    // missing is not evidence of anything. None of these precedes chopin's
+    // ledger replay, so a committed answer behind a lost response is
+    // returned as a replay, never hidden behind one of them.
     case "paused":
     case "implementation-active":
     case "draft-in-progress":
     case "state-diverged":
+    case "stale":
     case "document-unavailable":
-    case "unavailable":
-      return { kind: 'unknown', detail: `chopin cannot act now: ${refusalClaim.code}` }
+      return {
+        kind: 'unknown',
+        detail: `chopin cannot act now: ${refusalClaim.code}${refusalClaim.currentRevision !== undefined ? ` (the decision is at revision ${refusalClaim.currentRevision})` : ''}`,
+      }
     // Terminal: explicit evidence retry can never change.
     case "idempotency-conflict":
     case "unknown-decision":
-    case "not-allowed":
+    case "invalid-answer":
+    case "repository-forbidden":
     case "document-archived":
-    case "archived":
-      return { kind: 'failed', error: `chopin refused: ${refusalClaim.code}${message ? ` — ${message}` : ''}` }
-    case "resolved":
-      // The decision is already settled — terminal for this op, and the
-      // message names who settled it (evidence, not a guess); bounded so a
+      return { kind: 'failed', error: `chopin refused: ${refusalClaim.code}${withMessage}` }
+    case "already-settled":
+      // The decision is settled — terminal for this op. Chopin names its
+      // status and who settled it (evidence, not a guess); bounded so a
       // receiver cannot inflate persisted diagnostics.
-      return { kind: 'failed', error: `chopin refused: resolved${message ? ` — ${message}` : ''}` }
-    // `invalid` is ambiguous in chopin (input validation AND commit
-    // failures); anything unrecognized is evidence we cannot interpret —
-    // and receiver-supplied diagnostics stay bounded (round 4, P3).
+      return {
+        kind: 'failed',
+        error: `chopin refused: already-settled — the decision is ${refusalClaim.status ?? 'no longer open'}${refusalClaim.resolver ? `, settled by ${refusalClaim.resolver}` : ''}${withMessage}`,
+      }
+    // Anything unrecognized is evidence we cannot interpret — and
+    // receiver-supplied diagnostics stay bounded (round 4, P3).
     default:
       return { kind: 'unknown', detail: `chopin refusal left unresolved: ${refusalClaim.code.slice(0, 100)}` }
   }
