@@ -151,8 +151,9 @@ export class Outbox {
  * the intake envelope's coordination binding (document/question/revision
  * captured at intake) and the operator's recorded choice. Called ONCE at
  * decision time; the returned bytes are what ships, forever. The shape
- * mirrors the fork's answer_decision input contract (id, questionId,
- * revision, optionIds, idempotencyKey). */
+ * mirrors chopin's answer_decision input contract (id, decisionId,
+ * revision, optionIds, idempotencyKey). That schema refuses unknown
+ * arguments, so the intake's `questionId` ships under chopin's name. */
 export function buildAnswerOp(
   runId: string,
   coordination: { documentId: string, questionId: string, revision: number },
@@ -169,7 +170,7 @@ export function buildAnswerOp(
       tool: 'answer_decision',
       arguments: {
         id: coordination.documentId,
-        questionId: coordination.questionId,
+        decisionId: coordination.questionId,
         revision: coordination.revision,
         optionIds: [choice],
         idempotencyKey: opKey,

@@ -81,13 +81,15 @@ test('the decision and its outbound intent commit together (one transaction)', a
     assert.equal(op.target_system, 'chopin')
     assert.equal(op.status, 'pending', 'no transport was wired: intent committed, dispatch not yet attempted')
     assert.equal(op.op_key, `wd:${runId}:answer`)
-    // The payload mirrors the fork's answer_decision contract, built ONLY
-    // from the persisted intake envelope + recorded choice.
+    // The payload mirrors chopin's answer_decision contract, built ONLY
+    // from the persisted intake envelope + recorded choice. chopin refuses
+    // unknown arguments, so the intake's questionId ships as decisionId and
+    // this exact key set is the contract.
     assert.deepEqual(JSON.parse(op.payload_json), {
       tool: 'answer_decision',
       arguments: {
         id: 'https://chopin.test/d/abc123',
-        questionId: 'runtime-floor',
+        decisionId: 'runtime-floor',
         revision: 7,
         optionIds: ['approve'],
         idempotencyKey: `wd:${runId}:answer`,
