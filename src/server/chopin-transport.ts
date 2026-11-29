@@ -656,11 +656,15 @@ export function mapChopinOutcome(
       }
       return { kind: 'unknown', detail: `chopin cannot act now: stale${at !== undefined ? ` (the decision is at revision ${at})` : ''}` }
     }
-    // Nothing was settled and the operator clears it by granting access;
-    // a failed op is never resent, so it stays resumable like a rejected
-    // credential.
+    // Nothing was settled and the operator clears it by granting access —
+    // to the repository, or, on a chopin that names coordination approvers,
+    // to the answer tools; a failed op is never resent, so it stays
+    // resumable like a rejected credential.
     case "repository-forbidden":
-      return { kind: 'unknown', detail: 'chopin will not let this bridge act on the repository (repository-forbidden) — check the bridge token\'s repository access' }
+      return {
+        kind: 'unknown',
+        detail: 'chopin will not let this bridge answer here (repository-forbidden) — check the bridge token\'s repository access, and on a chopin that names coordination approvers, that this bridge is one of them',
+      }
     // On a first attempt nothing of ours can hold this op's key, so a
     // conflict is a genuine one. On a retry chopin also returns it while
     // another attempt of this same answer is still executing.

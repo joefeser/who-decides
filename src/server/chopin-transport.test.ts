@@ -860,10 +860,14 @@ test('a rejected credential or origin is named and stays resumable; no other sta
     const settleOnStatus = await outcomeOf({ structuredContent: answered() }, status)
     assert.equal(settleOnStatus.kind, 'unknown', `HTTP ${status} must not confirm a settle`)
   }
-  // A bridge chopin will not act for is the same class: configuration.
+  // A bridge chopin will not act for is the same class: configuration. On
+  // the fork that includes its coordination approvers.
   const notAllowed = await outcomeOf(refusal({ code: 'repository-forbidden' }))
   assert.equal(notAllowed.kind, 'unknown')
-  if (notAllowed.kind === 'unknown') assert.match(notAllowed.detail ?? '', /repository-forbidden/)
+  if (notAllowed.kind === 'unknown') {
+    assert.match(notAllowed.detail ?? '', /repository-forbidden/)
+    assert.match(notAllowed.detail ?? '', /coordination approvers/)
+  }
 })
 
 test('non-answer kinds, foreign targets, and unexpected tools refuse without touching the wire', async () => {
