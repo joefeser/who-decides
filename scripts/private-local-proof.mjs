@@ -23,6 +23,28 @@ async function mcp(origin, token, name, args) {
   assert.ok(!body.error, JSON.stringify(body))
   return body.result
 }
+// Synthetic test of the browser's authenticated reopen protocol; never a human signoff.
+if (process.argv[2] === '--reopen') {
+  const config = read(process.argv[3])
+  const socket = new WebSocket(`${config.origin.replace('http:', 'ws:')}/ws?channel=${config.documentId}`, { headers: { cookie: config.cookie, origin: config.origin } })
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { socket.close(); reject(Error('reopen timed out')) }, 15_000)
+    socket.addEventListener('error', () => { clearTimeout(timer); reject(Error('reopen socket failed')) })
+    socket.addEventListener('close', event => console.log('reopen socket closed', event.code, event.reason))
+    socket.addEventListener('message', event => {
+      if (typeof event.data !== 'string') return
+      const frame = JSON.parse(event.data)
+      console.log('reopen protocol frame', frame.kind, frame.rid ?? '', frame.ok ?? '')
+      if (frame.kind === 'session:hello') socket.send(JSON.stringify({ kind: 'plan:open', ts: 0, rid: 'synthetic-open' }))
+      if (frame.kind === 'plan:open' && frame.rid === 'synthetic-open') socket.send(JSON.stringify({ kind: 'question:reopen', ts: 0, rid: 'synthetic-reopen', id: config.cardId }))
+      if (frame.rid === 'synthetic-reopen') {
+        clearTimeout(timer); socket.close()
+        if (frame.ok === true) resolve(); else reject(Error(JSON.stringify(frame)))
+      }
+    })
+  })
+  process.exit(0)
+}
 if (process.argv[2] === '--worker') {
   const file = process.argv[3]
   const config = read(file)
@@ -149,7 +171,7 @@ try {
   const card = await json(c + '/api/offline/decisions', { method: 'POST', headers: { authorization: `Bearer ${credentials.machine}`, origin: c }, body: JSON.stringify(request) })
   const retry = await json(c + '/api/offline/decisions', { method: 'POST', headers: { authorization: `Bearer ${credentials.machine}`, origin: c }, body: JSON.stringify(request) })
   assert.equal(retry.id, card.id)
-  const stale = await mcp(c, credentials.machine, 'answer_decision', { id: documentId, questionId: card.id, revision: card.revision + 1, optionIds: [request.options[0].id], idempotencyKey: 'stale-proof' })
+  const stale = await mcp(c, credentials.machine, 'answer_decision', { id: documentId, decisionId: card.id, revision: card.revision + 1, optionIds: [request.options[0].id], idempotencyKey: 'stale-proof' })
   assert.equal(stale.structuredContent.code, 'stale')
   const envelope = { schema: 'who-decides.decision-request.v0', sourceSystem: 'chopin', question: request.question, options: request.options, coordination: { documentId, questionId: card.id, revision: card.revision }, contextRefs: [`chopin:document:${documentId}`], digests: [{ algorithm: 'sha256', value: hash(JSON.stringify(request)) }] }
   const workerFile = path.join(dir, 'worker.json')
@@ -184,6 +206,30 @@ try {
   await op('/api/bridge/resume', { runId, probe: true })
   assert.equal(answerCalls, 2)
   await runWorker()
+  const reopenFile = path.join(dir, 'reopen.json')
+  write(reopenFile, { origin: c, cookie: chopinCookie, documentId, cardId: card.id })
+  const reopener = launch(bun, [path.resolve('scripts/private-local-proof.mjs'), '--reopen', reopenFile], wdRoot, {}, 'synthetic-reopen')
+  assert.equal((await reopener.done).code, 0)
+  const reopened = (await mcp(c, credentials.machine, 'read_coordination_snapshot', { id: documentId })).structuredContent.decisions.find(d => d.id === card.id)
+  assert.equal(reopened.status, 'reopened')
+  assert.ok(reopened.revision > card.revision)
+  assert.deepEqual(reopened.previous.choices, [request.options[0].id])
+  await op('/api/bridge/reconcile', { runId })
+  const nextCycle = await state()
+  assert.notEqual(nextCycle.runId, runId)
+  assert.equal(nextCycle.state, 'decision_required')
+  assert.equal(nextCycle.decision, null)
+  assert.equal(answerCalls, 2)
+  await Promise.all([stop(cs), stop(ws)])
+  cs = startChopin(); ws = startWd(); await Promise.all([ready(c, '/api/session', cs), ready(w, '/api/state', ws)])
+  assert.equal((await state()).runId, nextCycle.runId)
+  assert.equal((await state()).decision, null)
+  await op('/api/decision', { runId: nextCycle.runId, choice: request.options[1].id, rationale: 'Synthetic reconsideration', idempotencyKey: 'synthetic-reanswer' })
+  const reanswered = await state()
+  assert.equal(reanswered.outbox[0].status, 'confirmed')
+  assert.deepEqual(reanswered.outbox[0].result.result.decision.settled.optionIds, [request.options[1].id])
+  assert.equal(answerCalls, 3)
+  console.log('proof: reopened cycle survived restart and re-answer confirmed')
   await json(w + '/api/state', { method: 'DELETE', headers: { cookie } })
   const rejectRequest = { ...request, requestId: id() }
   const rejectCard = await json(c + '/api/offline/decisions', { method: 'POST', headers: { authorization: `Bearer ${credentials.machine}`, origin: c }, body: JSON.stringify(rejectRequest) })
@@ -191,8 +237,8 @@ try {
   const rejectedRun = await json(w + '/api/external/decisions', { method: 'POST', headers: { authorization: `Bearer ${credentials.intake}`, 'content-type': 'application/json' }, body: JSON.stringify(rejectEnvelope) })
   await op('/api/decision', { runId: rejectedRun.runId, choice: request.options[1].id, rationale: 'Synthetic rejection; do not continue', idempotencyKey: 'synthetic-reject' })
   assert.equal((await state()).outbox[0].status, 'confirmed')
-  assert.deepEqual((await state()).outbox[0].result.result.settled.choices, [request.options[1].id])
-  assert.equal(answerCalls, 3)
+  assert.deepEqual((await state()).outbox[0].result.result.decision.settled.optionIds, [request.options[1].id])
+  assert.equal(answerCalls, 4)
   before = (await mcp(c, credentials.machine, 'read_coordination_snapshot', { id: documentId })).structuredContent
   await Promise.all([stop(cs), stop(ws)])
   const backup = path.join(dir, 'restored'); mkdirSync(backup)
@@ -203,7 +249,7 @@ try {
   assert.equal((await state()).outbox[0].status, 'confirmed')
   assert.deepEqual((await mcp(c, credentials.machine, 'read_coordination_snapshot', { id: documentId })).structuredContent, before)
   write(path.join(dir, 'result.json'), { passed: true, observedAt: new Date().toISOString(), fixture: 'synthetic-operator-not-human-acceptance', osEgressDenied: egress,
-    pendingRestart: true, abruptCrashRecovery: true, encryptedSessionRestart: true, lostResponseRecovery: true, exactAnswerWireAttempts: answerCalls, independentSettlements: 2, approvalAndRejection: true, duplicateNoRedispatch: true, workerRestart: true, stoppedBackupRestore: true,
+    pendingRestart: true, abruptCrashRecovery: true, encryptedSessionRestart: true, lostResponseRecovery: true, exactAnswerWireAttempts: answerCalls, independentSettlements: 3, reopenedCycleRestart: true, reanswerConfirmed: true, approvalAndRejection: true, duplicateNoRedispatch: true, workerRestart: true, stoppedBackupRestore: true,
     staleAnswerRefused: true, privateReads: true, invalidMachineRefused: true, unauthorizedWorkspaceRefused: true, migrationAttempted: false,
     commits: { chopin: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: chopin, encoding: 'utf8' }).trim(), whoDecides: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wdRoot, encoding: 'utf8' }).trim() },
     sourceDiffSha256: { chopin: hash(execFileSync('git', ['diff', 'HEAD', '--'], { cwd: chopin })), whoDecides: hash(execFileSync('git', ['diff', 'HEAD', '--'], { cwd: wdRoot })) },

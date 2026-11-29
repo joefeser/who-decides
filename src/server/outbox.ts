@@ -21,25 +21,57 @@
  * receiver refusal on a retry may resolve it 'failed' — evidence, not a
  * guess. */
 import { randomUUID } from 'node:crypto'
-import type { RunStore, OutboxOpRow, OutboxOpKind, OutboxOpStatus } from './store/store'
+import type { RunStore, OutboxOpRow, OutboxOpKind, OutboxOpStatus, OutboxAttemptPrior } from './store/store'
 
 export type OutboxDispatchOutcome =
   | { kind: 'confirmed', result: unknown }
   | { kind: 'failed', error: string }
-  | { kind: 'unknown', detail?: string }
+  | { kind: 'unknown', detail?: string, sent?: boolean }
+
+/** Whether an earlier attempt of an op may have put it on the wire, as the
+ * op's persisted state records it. An attempt that was claimed and never
+ * resolved was abandoned in flight, so nothing is known. An attempt that
+ * resolved unknown carries the op's record of whether any attempt of it has
+ * sent: `false` only while none has. An outcome that does not say is read as
+ * sent — the doubt falls on never calling a retry a first attempt — which is
+ * also how rows written before the record existed are read. */
+export function mayHaveLeftWire(prior: OutboxAttemptPrior): boolean {
+  if (prior.status === 'dispatched') return true
+  if (prior.status !== 'unknown') return false
+  if (prior.resultJson === null) return true
+  try {
+    return (JSON.parse(prior.resultJson) as { sent?: unknown }).sent !== false
+  } catch {
+    return true
+  }
+}
+
+/** The op's record of whether any attempt of it has sent, after this
+ * attempt. It only ever turns true: an attempt that sent cannot be unsent by
+ * a later one that failed before the wire. An attempt that does not say
+ * leaves the record as it was. */
+function sentAfter(prior: OutboxAttemptPrior, outcome: OutboxDispatchOutcome): boolean | undefined {
+  if (outcome.kind !== 'unknown') return undefined
+  if (outcome.sent === true || mayHaveLeftWire(prior)) return true
+  return outcome.sent === false ? false : undefined
+}
 
 /** Transport only: receives the exact persisted payload and reports what
  * the receiver said. It must never rebuild, refresh, or re-derive any part
- * of the payload. */
+ * of the payload. `retried` says whether an earlier wire attempt of this op
+ * already left: a refusal that is also what the op's own committed effect
+ * would produce cannot then be read as someone else's. */
 export type OutboxDispatcher = (op: {
   opKey: string
   kind: OutboxOpKind
   targetSystem: string
   payload: unknown
+  retried: boolean
 }) => Promise<OutboxDispatchOutcome>
 
-/** Per-op outcome of a dispatch pass. `replayed: true` means the op was
- * already terminal and its PERSISTED result is echoed untouched. */
+/** Per-op outcome of a dispatch pass. `replayed: true` means the outcome is
+ * the op's persisted state and not this pass's own: an op that had already
+ * ended, or one another attempt owns. */
 export type OutboxOpOutcome = {
   opKey: string
   kind: OutboxOpKind
@@ -105,11 +137,14 @@ export class Outbox {
     // The durable claim covers every non-terminal state: a live attempt by
     // this or another instance owns the wire, and a crashed one leaves the
     // claim behind for the explicit force recovery — never an instant
-    // re-entry that could send beside a live attempt.
-    const claimed = await this.runs.claimOutboxAttempt(
+    // re-entry that could send beside a live attempt. The claim reports the
+    // op's state as it replaced it; whether this is a retry is read from
+    // that, never from the row this pass listed earlier, which another
+    // instance's whole attempt may already have overtaken.
+    const prior = await this.runs.claimOutboxAttempt(
       runId, op.op_key, this.#owner, new Date().toISOString(), force,
     )
-    if (!claimed) {
+    if (!prior) {
       return { opKey: op.op_key, kind: op.kind, status: 'in_progress', replayed: false, result: null }
     }
     const outcome = await dispatcher({
@@ -117,22 +152,34 @@ export class Outbox {
       kind: op.kind,
       targetSystem: op.target_system,
       payload: JSON.parse(op.payload_json),
+      retried: mayHaveLeftWire(prior),
     })
+    const sent = sentAfter(prior, outcome)
     const resultJson = JSON.stringify(
       outcome.kind === 'confirmed'
         ? { outcome: 'confirmed', result: outcome.result }
         : outcome.kind === 'failed'
           ? { outcome: 'failed', error: outcome.error }
-          : { outcome: 'unknown', detail: outcome.detail ?? null },
+          : {
+            outcome: 'unknown', detail: outcome.detail ?? null,
+            ...(sent === undefined ? {} : { sent }),
+          },
     )
-    const won = await this.runs.resolveOutboxOp(runId, op.op_key, outcome.kind, resultJson, new Date().toISOString())
+    // Only the attempt holding the claim resolves the op: one that was
+    // superseded by a forced claim cannot write over the attempt that took
+    // its place.
+    const won = await this.runs.resolveOutboxOp(runId, op.op_key, outcome.kind, resultJson, new Date().toISOString(), this.#owner)
     if (!won) {
+      // The op was not this attempt's to resolve: it had already ended, or
+      // another attempt holds it. What this attempt was told is then not the
+      // op's outcome — the row is, whatever the attempt saw. A superseded
+      // attempt may even have been shown a settle; reporting it would tell
+      // the operator the answer was recorded when nothing was.
       const authoritative = (await this.runs.getOutboxOps(runId)).find(row => row.op_key === op.op_key)
-      if (authoritative && (authoritative.status === 'confirmed' || authoritative.status === 'failed')) {
-        return {
-          opKey: op.op_key, kind: op.kind, status: authoritative.status, replayed: true,
-          result: authoritative.result_json === null ? null : JSON.parse(authoritative.result_json),
-        }
+      return {
+        opKey: op.op_key, kind: op.kind, replayed: true,
+        status: !authoritative || authoritative.status === 'dispatched' ? 'in_progress' : authoritative.status,
+        result: !authoritative || authoritative.result_json === null ? null : JSON.parse(authoritative.result_json),
       }
     }
     return {
@@ -151,8 +198,9 @@ export class Outbox {
  * the intake envelope's coordination binding (document/question/revision
  * captured at intake) and the operator's recorded choice. Called ONCE at
  * decision time; the returned bytes are what ships, forever. The shape
- * mirrors the fork's answer_decision input contract (id, questionId,
- * revision, optionIds, idempotencyKey). */
+ * mirrors chopin's answer_decision input contract (id, decisionId,
+ * revision, optionIds, idempotencyKey). That schema refuses unknown
+ * arguments, so the intake's `questionId` ships under chopin's name. */
 export function buildAnswerOp(
   runId: string,
   coordination: { documentId: string, questionId: string, revision: number },
@@ -169,7 +217,7 @@ export function buildAnswerOp(
       tool: 'answer_decision',
       arguments: {
         id: coordination.documentId,
-        questionId: coordination.questionId,
+        decisionId: coordination.questionId,
         revision: coordination.revision,
         optionIds: [choice],
         idempotencyKey: opKey,

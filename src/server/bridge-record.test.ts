@@ -55,7 +55,7 @@ function recordInput(overrides: Partial<Parameters<typeof buildBridgeRecord>[0]>
     targetSystem: 'chopin',
     operation: 'answer',
     idempotencyKey: 'wd:run-x:answer',
-    payloadJson: '{"tool":"answer_decision","arguments":{"id":"d","questionId":"q","revision":7,"optionIds":["approve"],"idempotencyKey":"wd:run-x:answer"}}',
+    payloadJson: '{"tool":"answer_decision","arguments":{"id":"d","decisionId":"q","revision":7,"optionIds":["approve"],"idempotencyKey":"wd:run-x:answer"}}',
     resultJson: JSON.stringify({ outcome: 'confirmed', result: { state: 'answered', settled: 'approve' } }),
     choice: 'approve',
     envelopeOptionIds: ['approve', 'send_back'],

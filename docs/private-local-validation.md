@@ -36,3 +36,19 @@ The private proof receipt records the generator SHA-256 `488a309e3c14a3d5f4e6cd6
 - No migration, employer scan, model execution, or hosted deployment occurred. Stories stay open for acceptance review; actual human sign-off remains pending.
 
 Use [the setup runbook](private-local-setup.md) to start the pair and repeat the proof. The supervisor runs in the foreground and stops its own children on exit.
+
+
+## November 29 dev integration
+
+The PoC integrates Who-Decides dev `57a115fadf102a49a53fa9fbc3b6efbcffd82eec` and Chopin dev `fb0367bda4f5d8d4291584bdb68ff1ffcc5dbb8a`. The reopen comparison now consumes upstream's confirmed `decision.settled` receipt, checks both decision IDs/statuses and duplicated actor/time fields, converts integer seconds to the snapshot's ISO timestamp, and compares unique option sets. Legacy receipt shapes refuse explicitly. The snapshot reader supplies the transport's wire-state argument. Transport confirmation, retry classification, and outbox claim/owner protections remain unchanged from dev.
+
+Validation on the integrated trees:
+
+- Who-Decides: 222 default tests passed; type check and production build passed. The final expanded reopen assertions passed in the 20-test bridge lane.
+- Disposable PostgreSQL 16: 54 tests passed; the task-owned container was removed. No lab database was used.
+- Hermetic upstream handler plus production Who-Decides transport: confirmed first answer, confirmed exact replay, refused conflicting key/payload, refused a fresh answer against an already-settled card.
+- Paired production local proof: pending restart, lost-response SIGKILL recovery, exact retry, browser-protocol reopen, one fresh unanswered cycle, restart of that cycle, confirmed re-answer, independent rejection, worker restart, and stopped backup/restore passed with OS egress denied. Four answer wire attempts yielded three settlements; duplicate resume produced no new dispatch.
+- Reopen is exercised by a synthetic authenticated browser-protocol client. This is not a new human acceptance signature. Existing walkthrough state remains untouched.
+- Chopin broad all-repository tests encountered missing `wget`/`flock` and connector environment failures; that run was stopped and is not a green full-suite result. Server/workspace gate results are recorded below when complete.
+
+No migration flow, hosted deployment, model call, or lab change is included. Private proof receipts remain under ignored `.tmp/private-local-proof-*`, with generator/input hashes and exact source identities.

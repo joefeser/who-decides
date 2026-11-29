@@ -12,9 +12,10 @@ export function reopenedRequest(envelope: unknown, snapshot: unknown, confirmed:
   if (matches.length !== 1) throw new Error('CARD_UNAVAILABLE')
   const card = matches[0]
   if (card.status !== 'reopened') throw new Error('CARD_NOT_REOPENED')
-  const settlement = (confirmed as { outcome?: string, result?: { settled?: { choices?: unknown, by?: unknown, at?: unknown } } })
+  const settlement = confirmed as { outcome?: string, result?: { status?: string, decisionId?: string, resolver?: string, committedAt?: number, decision?: { id?: string, status?: string, settled?: { optionIds?: unknown, by?: unknown, at?: number } } } }
   const previous = card.previous
-  const settled = settlement?.result?.settled
+  const result = settlement?.result
+  const settled = result?.decision?.settled
   const sameChoices = (a: unknown, b: unknown) => Array.isArray(a) && Array.isArray(b)
     && a.every(x => typeof x === 'string') && b.every(x => typeof x === 'string')
     && new Set(a).size === a.length && new Set(b).size === b.length
@@ -23,7 +24,12 @@ export function reopenedRequest(envelope: unknown, snapshot: unknown, confirmed:
     || typeof previous.by !== 'string' || !previous.by.trim() || typeof previous.at !== 'string'
     || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(previous.at)
     || !Number.isFinite(Date.parse(previous.at))
-    || previous.by !== settled.by || (previous.at !== settled.at && !(typeof settled.at === 'string' && Number.isFinite(Date.parse(settled.at)) && previous.at === new Date(Math.floor(Date.parse(settled.at) / 1000) * 1000).toISOString())) || !sameChoices(previous.choices, settled.choices)) {
+    || result?.status !== 'answered' || result.decisionId !== card.id
+    || result.decision?.id !== card.id || result.decision?.status !== 'answered'
+    || result.resolver !== settled.by || result.committedAt !== settled.at
+    || !Number.isSafeInteger(settled.at) || !Number.isFinite(new Date((settled.at ?? NaN) * 1000).getTime())
+    || previous.by !== settled.by || Date.parse(previous.at) !== (settled.at ?? NaN) * 1000
+    || !sameChoices(previous.choices, settled.optionIds)) {
     throw new Error('PREVIOUS_SETTLEMENT_MISMATCH')
   }
   if (!Number.isSafeInteger(card.revision) || card.revision < 0 || card.questions?.length !== 1 || card.questions[0].multiple) throw new Error('CARD_SHAPE_UNSUPPORTED')

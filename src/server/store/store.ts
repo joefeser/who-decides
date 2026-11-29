@@ -31,6 +31,13 @@ export type OutboxOpKind = 'answer' | 'approve'
 
 export type OutboxOpStatus = 'pending' | 'dispatched' | 'confirmed' | 'unknown' | 'failed'
 
+/** The state an op was in immediately before a claim took it. */
+export type OutboxAttemptPrior = {
+  status: OutboxOpStatus
+  /** The outcome its previous attempt persisted, if that attempt resolved one. */
+  resultJson: string | null
+}
+
 export type NewOutboxOp = {
   runId: string
   /** Receiver-side idempotency key (B4 replays the original result on an
@@ -125,18 +132,27 @@ export interface RunStore {
   acquireDecisionIntent(runId: string, invocationB: string, decisionJson: string, outboxOp?: NewOutboxOp): Promise<DecisionIntentRow>
   /** Outbox ops for a run in enqueue (creation) order. */
   getOutboxOps(runId: string): Promise<OutboxOpRow[]>
-  /** CAS pending -> dispatched: exactly one dispatcher owns an op's wire
-   * attempt. False = already dispatched (or terminal/missing). */
   /** Durably claim an op's wire attempt, in the shared store, so instances
    * sharing the database admit exactly one live attempt. A claim held by
    * another owner refuses (the caller reports in_progress); `force` is the
-   * explicit crash-recovery verb that takes an abandoned claim. */
-  claimOutboxAttempt(runId: string, opKey: string, owner: string, claimedAt: string, force?: boolean): Promise<boolean>
+   * explicit crash-recovery verb that takes an abandoned claim.
+   *
+   * A successful claim returns the op's state as the claim replaced it —
+   * read in the claim's own transaction, so it is what the store held, never
+   * a state some caller read earlier. A refused claim returns undefined. A
+   * claim that finds no row to lock and yet matches one — the op was
+   * inserted between the claim's read and its write — throws
+   * `OUTBOX_CLAIM_RACED_AN_INSERT` with the claim rolled back; it cannot
+   * happen for an op the caller listed before claiming. */
+  claimOutboxAttempt(runId: string, opKey: string, owner: string, claimedAt: string, force?: boolean): Promise<OutboxAttemptPrior | undefined>
   /** Per-op result row. Legal transitions: dispatched -> terminal,
    * unknown -> terminal (an explicit receiver response on a retry is
    * evidence, not a guess). Pending ops never resolve; terminal ops are
-   * immutable. */
-  resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string): Promise<boolean>
+   * immutable. Only the owner of the live claim resolves an op: an attempt
+   * superseded by a forced claim cannot write over the attempt that took
+   * its place. False means nothing was written — the row had already ended,
+   * or it is not this owner's to resolve. */
+  resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string, owner: string): Promise<boolean>
   /** CAS finalization (decision_required -> resuming): a slower duplicate
    * submission must never drag an already-completed run back to resuming.
    * False means the run already moved on — idempotent success for callers. */

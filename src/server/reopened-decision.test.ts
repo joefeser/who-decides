@@ -11,18 +11,23 @@ import { SqliteReceiptStore } from './store/sqlite-receipt-store'
 
 const env = { schema: 'who-decides.decision-request.v0', sourceSystem: 'chopin', question: 'Continue?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], coordination: { documentId: 'doc', questionId: 'card', revision: 0 }, contextRefs: ['chopin:doc:doc'], digests: [{ algorithm: 'sha256', value: 'a'.repeat(64) }] }
 const settled = { choices: ['yes'], by: 'bridge', at: '2026-11-25T15:25:50.000Z' }
-const snapshot = () => ({ decisions: [{ id: 'card', status: 'reopened', revision: 0, previous: settled, questions: [{ id: 'inner', question: 'Continue?', multiple: false, options: env.options }] }] })
-const confirmed = { outcome: 'confirmed', result: { settled } }
+const snapshot = () => ({ decisions: [{ id: 'card', status: 'reopened', revision: 2, previous: settled, questions: [{ id: 'inner', question: 'Continue?', multiple: false, options: env.options }] }] })
+const result = { status: 'answered', replayed: false, decisionId: 'card', resolver: 'bridge', committedAt: Date.parse(settled.at) / 1000, answers: { inner: ['yes'] }, decision: { id: 'card', status: 'answered', settled: { by: 'bridge', at: Date.parse(settled.at) / 1000, optionIds: ['yes'], answers: { inner: ['yes'] } } } }
+const confirmed = { outcome: 'confirmed', result }
 const principal = { principal: 'machine:chopin-bridge', credentialRef: 'machine-token-0123456789abcdef' }
 const channel = { sessionReference: 'op-session-deadbeefdeadbeef', authEventRef: 'op-passcode-login:2026-11-25T00:00:00.000Z' }
 
-test('same revision is a fresh cycle only with matching attributed previous settlement', () => {
+test('upstream reopened cycle requires matching attributed previous settlement', () => {
   const result = reopenedRequest(env, snapshot(), confirmed, 'prior')
-  assert.equal(result.envelope.coordination.revision, 0)
-  // Chopin's persisted card history projects seconds; MCP answer receipts keep milliseconds.
-  assert.doesNotThrow(() => reopenedRequest(env, snapshot(), { outcome: 'confirmed', result: { settled: { ...settled, at: '2026-11-25T15:25:50.221Z' } } }, 'prior'))
-  assert.throws(() => reopenedRequest(env, snapshot(), { outcome: 'confirmed', result: { settled: { ...settled, at: '2026-11-25T15:25:51.221Z' } } }, 'prior'), /MISMATCH/)
+  assert.equal(result.envelope.coordination.revision, 2)
+  for (const patch of [{ committedAt: 1 }, { resolver: 'other' }, { decisionId: 'other' }, { status: 'reopened' }]) {
+    assert.throws(() => reopenedRequest(env, snapshot(), { ...confirmed, result: { ...confirmed.result, ...patch } }, 'prior'), /MISMATCH/)
+  }
+  assert.throws(() => reopenedRequest(env, snapshot(), { outcome: 'confirmed', result: { settled } }, 'prior'), /MISMATCH/)
 
+  for (const patch of [{ id: 'other' }, { status: 'reopened' }, { settled: { ...confirmed.result.decision.settled, at: confirmed.result.committedAt + 0.25 } }, { settled: { ...confirmed.result.decision.settled, optionIds: ['yes', 'yes'] } }]) {
+    assert.throws(() => reopenedRequest(env, snapshot(), { ...confirmed, result: { ...confirmed.result, decision: { ...confirmed.result.decision, ...patch } } }, 'prior'), /MISMATCH/)
+  }
   assert.ok(result.envelope.contextRefs.includes('who-decides:prior-run:prior'))
   for (const field of ['by', 'at', 'choices'] as const) {
     const bad = structuredClone(snapshot())
@@ -41,7 +46,7 @@ test('concurrent reopen observation preserves old receipt, opens one unanswered 
   const dir = mkdtempSync(path.join(tmpdir(), 'wd-reopen-'))
   const calls: unknown[] = []
   let currentSnapshot = snapshot()
-  const create = () => new ConsoleEngine('test', { runs: new SqliteRunStore(dir), receipts: new SqliteReceiptStore(path.join(dir, "consumption.db")), bridgeReader: async () => currentSnapshot, bridgeDispatcher: async op => { calls.push(op.payload); return { kind: 'confirmed', result: { settled: { ...settled, choices: (op.payload as { arguments: { optionIds: string[] } }).arguments.optionIds } } } } })
+  const create = () => new ConsoleEngine('test', { runs: new SqliteRunStore(dir), receipts: new SqliteReceiptStore(path.join(dir, "consumption.db")), bridgeReader: async () => currentSnapshot, bridgeDispatcher: async op => { calls.push(op.payload); return { kind: 'confirmed', result: { ...result, decision: { ...result.decision, settled: { ...result.decision.settled, optionIds: (op.payload as { arguments: { optionIds: string[] } }).arguments.optionIds } } } } } })
   let engine = create()
   try {
     const first = await engine.startBridgeRun(env, principal); assert.ok(first.ok)

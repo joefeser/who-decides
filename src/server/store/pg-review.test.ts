@@ -80,6 +80,71 @@ if (skipWhenNoPostgres('store-review-pg suite')) {
     }
   })
 
+  test('a claim reports the state it replaced, as the store held it', async () => {
+    const tenant = randomUUID()
+    const store = new PostgresRunStore(pgConfig())
+    await store.initialize()
+    try {
+      const run = await store.ensureActiveRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const })
+      const opKey = `wd:${run.id}:answer`
+      await store.acquireDecisionIntent(run.id, 'inv-b', '{"choice":"approve"}', { runId: run.id, opKey, kind: 'answer', targetSystem: 'chopin', payloadJson: '{"tool":"answer_decision"}' })
+      assert.deepEqual(await store.claimOutboxAttempt(run.id, opKey, 'owner-a', 't1'), { status: 'pending', resultJson: null })
+      // Held by owner-a: another owner is refused and learns nothing.
+      assert.equal(await store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't2'), undefined)
+      assert.equal(await store.claimOutboxAttempt(run.id, 'missing-op', 'owner-b', 't2'), undefined)
+      const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
+      // Only the owner of the live claim resolves it.
+      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2a', 'owner-b'), false)
+      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2b', 'owner-a'), true)
+      assert.deepEqual(await store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't3'), { status: 'unknown', resultJson })
+    } finally {
+      await store.close()
+    }
+  })
+
+  test('a waiting claim reads the state the first claimer committed, not one from before (READ COMMITTED)', async () => {
+    const tenant = randomUUID()
+    const waiter = 'wd-claim-waiter-' + randomUUID().slice(0, 8)
+    const store = new PostgresRunStore(configWithOptions('-c default_transaction_isolation=READ\\ committed', waiter))
+    await store.initialize()
+    const holder = new Pool(pgConfig())
+    const client = await holder.connect()
+    try {
+      const run = await store.ensureActiveRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const })
+      const opKey = `wd:${run.id}:answer`
+      await store.acquireDecisionIntent(run.id, 'inv-b', '{"choice":"approve"}', { runId: run.id, opKey, kind: 'answer', targetSystem: 'chopin', payloadJson: '{"tool":"answer_decision"}' })
+
+      // A first claimer holds the op row in an open transaction and, inside
+      // it, resolves the op unknown — an attempt that sent and lost its
+      // response, moments before committing.
+      const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED')
+      await client.query('SELECT op_key FROM outbox_ops WHERE run_id = $1 AND op_key = $2 FOR UPDATE', [run.id, opKey])
+      await client.query("UPDATE outbox_ops SET status = 'unknown', result_json = $3, claim_owner = NULL WHERE run_id = $1 AND op_key = $2", [run.id, opKey, resultJson])
+
+      // The second claimer queues on that row, then reads what was committed.
+      // It is this claimer that must be seen waiting — by its own connection
+      // name — not merely some lock somewhere in the cluster.
+      const queued = store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't2')
+      let waiting = false
+      for (let i = 0; i < 500 && !waiting; i++) {
+        const blocked = await pgQuery(
+          'SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = $1 AND NOT l.granted AND a.application_name = $2',
+          ['transactionid', waiter])
+        waiting = Number(blocked.rows[0].n) > 0
+        if (!waiting) await delay(10)
+      }
+      assert.equal(waiting, true, 'the second claimer waited on the row the first holds')
+      await client.query('COMMIT')
+      assert.deepEqual(await queued, { status: 'unknown', resultJson }, 'the claim read the committed state, not the pending one it would have seen before')
+    } finally {
+      await client.query('ROLLBACK').catch(() => {})
+      client.release()
+      await holder.end()
+      await store.close()
+    }
+  })
+
   test('a decision racing the archive never strands its op (READ COMMITTED)', async () => {
     const store = new PostgresRunStore(pgConfig())
     await store.initialize()
