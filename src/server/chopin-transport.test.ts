@@ -17,6 +17,7 @@ import {
   isValidBearerToken, BridgeTransportConfigError,
 } from './chopin-transport'
 import type { ChopinTransportConfig } from './chopin-transport'
+import type { OutboxDispatcher } from './outbox'
 
 const OPTION = 'opt-markdown'
 /** 2026-11-11T00:00:00Z — chopin states times in epoch seconds. */
@@ -79,11 +80,14 @@ function refusal(refusal: Record<string, unknown>, isError = true) {
   return { isError, structuredContent: refusal, content: [{ type: 'text', text: JSON.stringify(refusal) }] }
 }
 
-function answerOp() {
+/** The persisted answer op. `retried` is what the outbox says about it:
+ * false for an op never sent, true once an earlier attempt left. */
+function answerOp(retried = false) {
   return {
     opKey: 'wd:run-1:answer',
     kind: 'answer' as const,
     targetSystem: 'chopin',
+    retried,
     payload: { tool: 'answer_decision', arguments: { id: 'doc-1', decisionId: 'card-1', revision: 2, optionIds: [OPTION], idempotencyKey: 'wd:run-1:answer' } },
   }
 }
@@ -96,8 +100,15 @@ function handshaken(...responses: Array<() => Response>) {
 }
 
 /** The outcome of sending the answer op to one scripted tool-call result. */
-async function outcomeOf(result: unknown, status = 200, op = answerOp()) {
+async function outcomeOf(result: unknown, status = 200, op: Parameters<OutboxDispatcher>[0] = answerOp()) {
   const fake = handshaken(json({ jsonrpc: '2.0', id: 2, result }, status))
+  return createChopinOutboxDispatcher(config({ fetchImpl: fake.fetchImpl }))(op)
+}
+
+/** The outcome of sending the answer op to one scripted raw response —
+ * for bodies that are not plain JSON, such as an SSE stream. */
+async function rawOutcome(response: () => Response, op: Parameters<OutboxDispatcher>[0] = answerOp()) {
+  const fake = handshaken(response)
   return createChopinOutboxDispatcher(config({ fetchImpl: fake.fetchImpl }))(op)
 }
 
@@ -278,7 +289,7 @@ test('terminal refusals resolve failed; ambiguous ones never do', async () => {
   const invalid = await refused({ code: 'invalid-answer', message: 'unknown option id: opt-nope' })
   assert.equal(invalid.kind, 'failed')
   if (invalid.kind === 'failed') assert.match(invalid.error, /unknown option id: opt-nope/)
-  for (const code of ['unknown-decision', 'repository-forbidden', 'document-archived']) {
+  for (const code of ['unknown-decision', 'document-archived']) {
     assert.equal((await refused({ code })).kind, 'failed', `code ${code} is terminal`)
   }
   // Unrecognized codes and unparseable text are evidence we cannot interpret.
@@ -324,10 +335,22 @@ test('a refusal may describe the decision as answered without becoming a settle 
   assert.ok(inflated.error.length < 300, 'receiver text must be bounded')
 })
 
-test('the revision a stale refusal names is evidence; a malformed one is dropped', async () => {
-  const stale = await outcomeOf(refusal({ code: 'stale', currentRevision: 5 }))
-  assert.equal(stale.kind, 'unknown')
-  if (stale.kind === 'unknown') assert.equal(stale.detail, 'chopin cannot act now: stale (the decision is at revision 5)')
+test('a stale refusal says whether the revision moved or another submit holds the decision', async () => {
+  // Chopin returns `stale` for two conditions it does not separate. This
+  // op's answer was made against revision 2.
+  const moved = await outcomeOf(refusal({ code: 'stale', currentRevision: 5 }))
+  if (moved.kind !== 'unknown') assert.fail('stale stays resumable')
+  assert.equal(moved.detail, 'chopin cannot act now: stale (the decision is at revision 5; this answer was made against 2)')
+
+  // The revision it names is the one the answer was made against: nothing
+  // moved, something else is mid-submit.
+  const held = await outcomeOf(refusal({ code: 'stale', currentRevision: 2 }))
+  if (held.kind !== 'unknown') assert.fail('stale stays resumable')
+  assert.equal(held.detail, 'chopin cannot act now: stale (another submit holds the decision)')
+
+  const unnamed = await outcomeOf(refusal({ code: 'stale' }))
+  if (unnamed.kind !== 'unknown') assert.fail('stale stays resumable')
+  assert.equal(unnamed.detail, 'chopin cannot act now: stale')
 
   const malformed = await outcomeOf(refusal({ code: 'stale', currentRevision: 'five' }))
   if (malformed.kind !== 'unknown') assert.fail('stale stays resumable')
@@ -349,6 +372,123 @@ test('replay flags are compared like settle attribution', async () => {
   // A witness that simply does not mention the flag adds no competing claim.
   const unmentioned = await outcomeOf({ structuredContent: answered({ replayed: true }), content: [{ type: 'text', text: JSON.stringify({ status: 'answered' }) }] })
   assert.equal(unmentioned.kind, 'confirmed')
+})
+
+test('a retry cannot read its own committed answer as a stranger\'s settle', async () => {
+  // Chopin commits an answer and then completes its ledger row. If it dies
+  // between the two, the retry is refused exactly as a stranger's settle
+  // would be — naming the same login, because the bridge speaks as the
+  // operator. On a first attempt the same refusal is certainly someone
+  // else's answer.
+  const already = { code: 'already-settled', status: 'answered', resolver: 'joefeser' }
+  const retried = await outcomeOf(refusal(already), 200, answerOp(true))
+  assert.equal(retried.kind, 'unknown')
+  if (retried.kind === 'unknown') {
+    assert.equal(
+      retried.detail,
+      'chopin reports the decision is answered, settled by joefeser — an earlier attempt of this answer may be the one that settled it; check the card in chopin before deciding again',
+    )
+  }
+  assert.equal((await outcomeOf(refusal(already))).kind, 'failed')
+  // A decision that ended some other way is not an answer of ours.
+  assert.equal((await outcomeOf(refusal({ code: 'already-settled', status: 'discarded' }), 200, answerOp(true))).kind, 'failed')
+})
+
+test('on a retry an idempotency conflict may be another attempt still executing', async () => {
+  const retried = await outcomeOf(refusal({ code: 'idempotency-conflict' }), 200, answerOp(true))
+  assert.equal(retried.kind, 'unknown')
+  if (retried.kind === 'unknown') assert.match(retried.detail ?? '', /another attempt of this answer may still be executing/)
+  // On a first attempt nothing of ours holds this op's key.
+  assert.equal((await outcomeOf(refusal({ code: 'idempotency-conflict' }))).kind, 'failed')
+})
+
+test('the attribution beside a settle is compared between witnesses like the settle itself', async () => {
+  // The reviewer's probe: a text witness naming another resolver,
+  // decision, and commit time beside a valid structured settle.
+  const probe = await outcomeOf({
+    structuredContent: answered(),
+    content: [{ type: 'text', text: JSON.stringify({ status: 'answered', replayed: false, decisionId: 'card-9', committedAt: AT + 1, resolver: 'eve', decision: { id: 'card-9' } }) }],
+  })
+  assert.equal(probe.kind, 'unknown')
+  if (probe.kind === 'unknown') assert.match(probe.detail ?? '', /attribution/)
+
+  for (const [patch, field] of [
+    [{ resolver: 'eve' }, 'resolver'],
+    [{ committedAt: AT + 1 }, 'commit time'],
+    [{ decisionId: 'card-9' }, 'decision'],
+    [{ decision: decision({ id: 'card-9' }) }, 'decision'],
+  ] as Array<[Record<string, unknown>, string]>) {
+    const outcome = await outcomeOf({ structuredContent: answered(), content: [{ type: 'text', text: JSON.stringify(answered(patch)) }] })
+    assert.equal(outcome.kind, 'unknown', `a text witness naming another ${field} must not confirm`)
+    if (outcome.kind === 'unknown') assert.match(outcome.detail ?? '', /attribution/)
+  }
+
+  // Agreeing copies confirm, and a witness supplying none of them still agrees.
+  const agreeing = await outcomeOf({ structuredContent: answered(), content: [{ type: 'text', text: JSON.stringify(answered()) }] })
+  assert.equal(agreeing.kind, 'confirmed')
+  const partial = await outcomeOf({ structuredContent: answered(), content: [{ type: 'text', text: JSON.stringify({ status: 'answered', resolver: 'joefeser' }) }] })
+  assert.equal(partial.kind, 'confirmed')
+
+  // A copy that is present but not the type chopin emits is malformed evidence.
+  for (const patch of [{ resolver: 7 }, { committedAt: 'yesterday' }, { decisionId: [] }, { replayed: false, decision: { id: 9 } }]) {
+    const outcome = await outcomeOf({ structuredContent: answered(), content: [{ type: 'text', text: JSON.stringify({ status: 'answered', ...patch }) }] })
+    assert.equal(outcome.kind, 'unknown', `${JSON.stringify(patch)} must not confirm`)
+  }
+})
+
+test('a settle must be an answered snapshot and the one answered', async () => {
+  // Chopin builds a settled block only for an answered record.
+  const reopened = await outcomeOf({ structuredContent: answered({ decision: decision({ status: 'reopened' }) }) })
+  assert.equal(reopened.kind, 'unknown')
+  if (reopened.kind === 'unknown') assert.match(reopened.detail ?? '', /two different statuses/)
+
+  // Option ids that match do not make it ours: the settle must name the
+  // decision the op answered. This one is internally consistent and names
+  // another card.
+  const other = await outcomeOf({ structuredContent: answered({ decisionId: 'card-9', decision: decision({ id: 'card-9' }) }) })
+  assert.equal(other.kind, 'unknown')
+  if (other.kind === 'unknown') assert.match(other.detail ?? '', /other than the one answered/)
+
+  // Chopin returns the card id even when the caller named a question
+  // inside it, so either names the decision.
+  const args = answerOp().payload.arguments as Record<string, unknown>
+  const byQuestion = {
+    ...answerOp(),
+    payload: { tool: 'answer_decision', arguments: { ...args, decisionId: 'q-format' } },
+  }
+  const namedByQuestion = await outcomeOf({
+    structuredContent: answered({ decision: decision({ questions: [{ id: 'q-format' }] }) }),
+  }, 200, byQuestion)
+  assert.equal(namedByQuestion.kind, 'confirmed')
+})
+
+test('the tools/call response is read out of a stream even when a notification follows it', async () => {
+  const sse = (events: string[]) => () => new Response(
+    events.map(event => `event: message\ndata: ${event}\n\n`).join(''),
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  )
+  const settle = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { structuredContent: answered() } })
+  const note = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'answer recorded' } })
+  assert.equal((await rawOutcome(sse([settle, note]))).kind, 'confirmed')
+  assert.equal((await rawOutcome(sse([settle]))).kind, 'confirmed')
+  // An event that is not JSON beside the response does not hide it.
+  assert.equal((await rawOutcome(sse([settle, 'not json']))).kind, 'confirmed')
+  // A stream with no response for this call is still reported uncorrelated.
+  const stray = await rawOutcome(sse([note, JSON.stringify({ jsonrpc: '2.0', id: 7, result: { structuredContent: answered() } })]))
+  assert.equal(stray.kind, 'unknown')
+  if (stray.kind === 'unknown') assert.match(stray.detail ?? '', /not correlated/)
+})
+
+test('a settle that arrives only as text names what is missing', async () => {
+  // The confirmation reads the structured result; the day a receiver stops
+  // sending it, the unknown says why.
+  const textOnly = await outcomeOf({ content: [{ type: 'text', text: JSON.stringify(answered()) }] })
+  assert.equal(textOnly.kind, 'unknown')
+  if (textOnly.kind === 'unknown') assert.equal(textOnly.detail, 'chopin carried the settle only as text; its structured result is missing')
+  // An error indication that carries it is still an uninterpretable refusal.
+  const errored = await outcomeOf({ isError: true, content: [{ type: 'text', text: JSON.stringify(answered()) }] })
+  if (errored.kind !== 'unknown') assert.fail('an error indication never confirms')
+  assert.equal(errored.detail, 'chopin error response carried no interpretable refusal')
 })
 
 test('round-4 probes: contradictory witnesses and malformed attribution never settle', async () => {
@@ -602,31 +742,65 @@ test('a malformed credential cannot construct the dispatcher nor leak through a 
   assert.deepEqual(outcome, { kind: 'unknown', detail: 'chopin unreachable' })
 })
 
-test('credential rejection and 5xx map honestly; 403 names both candidate causes', async () => {
-  const rejected = fakeChopin([json({ error: 'unauthorized' }, 401)])
-  const rejectedOutcome = await createChopinOutboxDispatcher(config({ fetchImpl: rejected.fetchImpl }))(answerOp())
-  assert.equal(rejectedOutcome.kind, 'failed')
+test('a rejected credential or origin is named and stays resumable; no other status is evidence', async () => {
+  // Nothing was settled, and the operator clears it by fixing
+  // configuration. A failed op is terminal and could never be resent, so
+  // these stay unknown.
+  const rejected = await rawOutcome(() => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }))
+  assert.equal(rejected.kind, 'unknown')
 
-  const forbidden = fakeChopin([json('origin not allowed', 403)])
-  const forbiddenOutcome = await createChopinOutboxDispatcher(config({ fetchImpl: forbidden.fetchImpl }))(answerOp())
-  assert.equal(forbiddenOutcome.kind, 'failed')
-  if (forbiddenOutcome.kind === 'failed') assert.match(forbiddenOutcome.error, /token and the Origin/)
+  const forbidden = await rawOutcome(() => new Response('origin not allowed', { status: 403 }))
+  assert.equal(forbidden.kind, 'unknown')
+  if (forbidden.kind === 'unknown') assert.match(forbidden.detail ?? '', /token and the Origin/)
 
-  const broken = fakeChopin([json('boom', 500)])
-  assert.equal((await createChopinOutboxDispatcher(config({ fetchImpl: broken.fetchImpl }))(answerOp())).kind, 'unknown')
+  // The receiver's contract describes no other non-2xx status, so none of
+  // them carries a refusal — however well-formed the body looks. A terminal
+  // refusal on a 409 is the asymmetry: settle evidence on the same status
+  // is already refused.
+  const already = { code: 'already-settled', status: 'answered', resolver: 'joefeser' }
+  for (const status of [500, 503, 429, 409, 404, 302]) {
+    const outcome = await outcomeOf(refusal(already), status)
+    assert.equal(outcome.kind, 'unknown', `HTTP ${status} must not resolve a refusal`)
+    if (outcome.kind === 'unknown') assert.equal(outcome.detail, `chopin HTTP ${status}`)
+    const settleOnStatus = await outcomeOf({ structuredContent: answered() }, status)
+    assert.equal(settleOnStatus.kind, 'unknown', `HTTP ${status} must not confirm a settle`)
+  }
+  // A bridge chopin will not act for is the same class: configuration.
+  const notAllowed = await outcomeOf(refusal({ code: 'repository-forbidden' }))
+  assert.equal(notAllowed.kind, 'unknown')
+  if (notAllowed.kind === 'unknown') assert.match(notAllowed.detail ?? '', /repository-forbidden/)
 })
 
 test('non-answer kinds, foreign targets, and unexpected tools refuse without touching the wire', async () => {
   const { fetchImpl, calls } = fakeChopin([])
   const transport = createChopinOutboxDispatcher(config({ fetchImpl }))
-  const approve = await transport({ opKey: 'k', kind: 'approve', targetSystem: 'chopin', payload: {} })
+  const approve = await transport({ opKey: 'k', kind: 'approve', targetSystem: 'chopin', retried: false, payload: {} })
   assert.equal(approve.kind, 'failed')
-  const foreign = await transport({ opKey: 'k', kind: 'answer', targetSystem: 'github', payload: {} })
+  const foreign = await transport({ opKey: 'k', kind: 'answer', targetSystem: 'github', retried: false, payload: {} })
   assert.equal(foreign.kind, 'failed')
-  const wrongTool = await transport({ opKey: 'k', kind: 'answer', targetSystem: 'chopin', payload: { tool: 'start_implementation', arguments: {} } })
+  const wrongTool = await transport({ opKey: 'k', kind: 'answer', targetSystem: 'chopin', retried: false, payload: { tool: 'start_implementation', arguments: {} } })
   assert.equal(wrongTool.kind, 'failed')
   if (wrongTool.kind === 'failed') assert.match(wrongTool.error, /unexpected tool/)
   assert.equal(calls.length, 0)
+})
+
+test('an answer that could never be confirmed is refused before it leaves', async () => {
+  // No option ids means no settle can match the persisted answer, so the
+  // op would take its effect and stay unknown for good. It must not reach
+  // the receiver — not as a text answer, not as an empty list, not as a
+  // list of something else.
+  const { fetchImpl, calls } = fakeChopin([])
+  const transport = createChopinOutboxDispatcher(config({ fetchImpl }))
+  const opWith = (optionIds: unknown) => ({
+    opKey: 'wd:run-1:answer', kind: 'answer' as const, targetSystem: 'chopin', retried: false,
+    payload: { tool: 'answer_decision', arguments: { id: 'doc-1', decisionId: 'card-1', revision: 2, optionIds, idempotencyKey: 'wd:run-1:answer' } },
+  })
+  for (const optionIds of [undefined, [], ['opt-markdown', 7], 'opt-markdown']) {
+    const outcome = await transport(opWith(optionIds))
+    assert.equal(outcome.kind, 'failed', `optionIds ${JSON.stringify(optionIds)} must not leave`)
+    if (outcome.kind === 'failed') assert.match(outcome.error, /no option ids/)
+  }
+  assert.equal(calls.length, 0, 'nothing reached the wire')
 })
 
 test('malformed or non-settle responses never fabricate success', async () => {
@@ -679,6 +853,7 @@ test('round-9 probes: duplicate options never stand in for a missing one; cap st
     opKey: 'wd:run-9:answer',
     kind: 'answer' as const,
     targetSystem: 'chopin',
+    retried: false,
     payload: { tool: 'answer_decision', arguments: { id: 'doc-1', decisionId: 'card-1', revision: 2, optionIds: [OPTION, optionB], idempotencyKey: 'wd:run-9:answer' } },
   }
   const both = { optionIds: [OPTION, optionB], by: 'joe', at: AT }
@@ -708,6 +883,7 @@ test('round-9 probes: duplicate options never stand in for a missing one; cap st
     opKey: 'wd:run-10:answer',
     kind: 'answer' as const,
     targetSystem: 'chopin',
+    retried: false,
     payload: { tool: 'answer_decision', arguments: { id: 'doc-1', decisionId: 'card-1', revision: 2, optionIds: [OPTION, OPTION], idempotencyKey: 'wd:run-10:answer' } },
   }
   const singleA = await outcomeOf({ structuredContent: settledByJoe() }, 200, duplicatedPersistedOp)

@@ -170,6 +170,23 @@ test('a lost response resolves unknown — retained, never guessed up or down', 
   }
 })
 
+test('the dispatcher learns whether an earlier wire attempt already left', async () => {
+  const { engine, dir } = freshEngine()
+  try {
+    const runId = await decide(engine)
+    const retries: boolean[] = []
+    const seen: OutboxDispatcher = async op => {
+      retries.push(op.retried)
+      return { kind: 'unknown', detail: 'no response before disconnect' }
+    }
+    await engine.dispatchBridgeOps(runId, seen)
+    await engine.dispatchBridgeOps(runId, seen)
+    assert.deepEqual(retries, [false, true], 'a never-sent op is not a retry; a resumed one is')
+  } finally {
+    await cleanup(dir, engine)
+  }
+})
+
 test('same-key retry returns the original result when the receiver confirms', async () => {
   const { engine, dir } = freshEngine()
   try {

@@ -30,12 +30,15 @@ export type OutboxDispatchOutcome =
 
 /** Transport only: receives the exact persisted payload and reports what
  * the receiver said. It must never rebuild, refresh, or re-derive any part
- * of the payload. */
+ * of the payload. `retried` says whether an earlier wire attempt of this op
+ * already left: a refusal that is also what the op's own committed effect
+ * would produce cannot then be read as someone else's. */
 export type OutboxDispatcher = (op: {
   opKey: string
   kind: OutboxOpKind
   targetSystem: string
   payload: unknown
+  retried: boolean
 }) => Promise<OutboxDispatchOutcome>
 
 /** Per-op outcome of a dispatch pass. `replayed: true` means the op was
@@ -117,6 +120,9 @@ export class Outbox {
       kind: op.kind,
       targetSystem: op.target_system,
       payload: JSON.parse(op.payload_json),
+      // The row's status before this claim: anything other than a
+      // never-sent op means an earlier attempt already left.
+      retried: op.status !== 'pending',
     })
     const resultJson = JSON.stringify(
       outcome.kind === 'confirmed'

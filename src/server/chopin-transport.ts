@@ -13,8 +13,9 @@
  * `decision` whose `settled` block names who settled (`by`), when (`at`,
  * epoch seconds), and exactly the persisted option ids. Chopin states the
  * resolver and the commit time twice — beside the result and inside the
- * settle — and names the decision twice; both copies must agree. A `status`
- * string alone never confirms.
+ * settle — and names the decision twice; both copies must agree, in the
+ * structured result and in every text witness. A `status` string alone
+ * never confirms.
  *
  * OUTCOME MAPPING (unknown stays unknown; review round 1, P1-2):
  *  - recoverable conditions (paused, implementation-active,
@@ -22,11 +23,17 @@
  *    unknown. Chopin answers an exact retry from its invocation ledger
  *    before any of these checks, and none of them is evidence that the
  *    answer can never land.
- *  - unrepairable, explicit terminal evidence (idempotency-conflict,
- *    unknown-decision, already-settled, invalid-answer, repository-forbidden,
- *    document-archived) → failed
+ *  - a bridge chopin will not act for (HTTP 401/403, repository-forbidden)
+ *    → unknown. Nothing was settled, and the operator clears it by fixing
+ *    configuration; a failed op is terminal and could never be resent.
+ *  - refusals a retry cannot tell from its own committed answer
+ *    (already-settled for an answered decision, idempotency-conflict) →
+ *    unknown on a retry, failed on a first attempt.
+ *  - unrepairable, explicit terminal evidence (unknown-decision,
+ *    invalid-answer, document-archived) → failed
  *  - uninterpreted receiver responses (unrecognized codes, unparseable
- *    text, RPC errors, 5xx, malformed bodies) → unknown, never fabricated
+ *    text, RPC errors, any non-2xx, malformed bodies) → unknown, never
+ *    fabricated
  *  - transport loss → unknown with a FIXED diagnostic (never the exception
  *    text: a malformed bearer once leaked through Headers' error message
  *    into the persisted result)
@@ -100,11 +107,29 @@ type RefusalClaim = {
   currentRevision?: number
 }
 
+/** What the op persisted beyond the bytes on the wire: what a settle must
+ * name and match, and whether this is a retry. */
+export type ChopinExpectation = {
+  /** The decision the op named — a card id, or a question id inside it. */
+  decisionId?: string
+  /** The open revision the answer was decided against. */
+  revision?: number
+  /** Whether an earlier wire attempt of this op already left. */
+  retried?: boolean
+}
+
 type SettleClaim = {
   source: 'structured' | 'text'
   kind: 'settle'
   /** Chopin's `replayed` flag; absent when a witness does not supply it. */
   replayed?: boolean
+  /** The attribution stated beside the settle, each stated once more
+   * inside it; absent when a witness does not supply it. */
+  resolver?: unknown
+  committedAt?: unknown
+  decisionId?: unknown
+  /** The decision as its own snapshot names it. */
+  snapshotId?: unknown
   settled?: SettledBlock
   /** A settle field that is present on this witness but malformed. */
   malformed?: true
@@ -198,12 +223,23 @@ async function chopinToolCall(
   // persisted diagnostic.
   let body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined
   try {
-    const dataLine = text.split('\n').filter(line => line.startsWith('data:')).at(-1)
-    body = dataLine
-      ? JSON.parse(dataLine.slice(5).trim()) as McpCallResult
-      : text.trim().startsWith('{')
-      ? JSON.parse(text) as McpCallResult
-      : undefined
+    const dataLines = text.split('\n').filter(line => line.startsWith('data:'))
+    // An SSE stream can carry notifications beside the response. The body
+    // read is the one correlated to this call; a stream without it keeps
+    // its last event, so the correlation check below still reports it.
+    const envelopes = dataLines.map(line => {
+      try {
+        return JSON.parse(line.slice(5).trim()) as McpCallResult & { id?: unknown }
+      } catch {
+        return undefined
+      }
+    })
+    body = envelopes.find(envelope => envelope?.id === CALL_ID)
+      ?? (dataLines.length > 0
+        ? envelopes.at(-1)
+        : text.trim().startsWith('{')
+        ? JSON.parse(text) as McpCallResult
+        : undefined)
   } catch {
     return { http: call.status, body: undefined }
   }
@@ -218,15 +254,16 @@ async function chopinToolCall(
  * agreeing with its own second copy (round 4, P2: a nonblank actor and a
  * count of seconds chopin actually emits — `by: " "` / `at: "yesterday"`
  * are not evidence; resolver, commit time and decision each stated twice)
- * with `optionIds` equal to the persisted answer. Any recognized settle
- * claim is verified even when incomplete, so its failure mode gets the
- * precise unverifiable-settle detail instead of the generic fallthrough.
- * Bodies with no settle claim return undefined and fall through to the
- * refusal mapping. */
+ * with `optionIds` equal to the persisted answer, and naming the decision
+ * the op answered. Any recognized settle claim is verified even when
+ * incomplete, so its failure mode gets the precise unverifiable-settle
+ * detail instead of the generic fallthrough. Bodies with no settle claim
+ * return undefined and fall through to the refusal mapping. */
 function genuineSettle(
   http: number,
   body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined,
   expectedOptionIds: readonly string[],
+  expected: ChopinExpectation,
 ): { confirmed: true, result: Record<string, unknown> } | { rejected: string } | undefined {
   const raw = body?.result?.structuredContent
   const structured = plain(raw) ? raw : undefined
@@ -271,6 +308,23 @@ function genuineSettle(
   }
   if (structured.committedAt !== at) {
     return rejected('settle evidence carries two different commit times')
+  }
+  // The snapshot's own status is the last copy: chopin builds a `settled`
+  // block only for an answered record, so one beside another status is not
+  // a result it emits.
+  if (decision.status !== 'answered') {
+    return rejected('settle evidence names two different statuses')
+  }
+  // The settle must be the one asked for. Chopin returns the CARD id even
+  // when the caller named a question inside it, so the persisted decision
+  // counts as named by either.
+  if (expected.decisionId !== undefined) {
+    const questions = Array.isArray(decision.questions) ? decision.questions : []
+    const named = structured.decisionId === expected.decisionId
+      || questions.some(question => plain(question) && question.id === expected.decisionId)
+    if (!named) {
+      return rejected('settle evidence names a decision other than the one answered')
+    }
   }
   const optionIds = settled.optionIds
   if (!Array.isArray(optionIds) || optionIds.length === 0) {
@@ -349,10 +403,21 @@ function textClaims(
         else malformed = true
       } else malformed = true
       if (parsed.replayed !== undefined && typeof parsed.replayed !== 'boolean') malformed = true
+      // A copy that is present but not the type chopin emits contradicts,
+      // exactly like a malformed `settled` field.
+      if (parsed.resolver !== undefined && typeof parsed.resolver !== 'string') malformed = true
+      if (parsed.committedAt !== undefined && typeof parsed.committedAt !== 'number') malformed = true
+      if (parsed.decisionId !== undefined && typeof parsed.decisionId !== 'string') malformed = true
+      const snapshotId = plain(decision) ? decision.id : undefined
+      if (snapshotId !== undefined && typeof snapshotId !== 'string') malformed = true
       pushes.push({
         source: 'text',
         kind: 'settle',
         ...(typeof parsed.replayed === 'boolean' ? { replayed: parsed.replayed } : {}),
+        ...(typeof parsed.resolver === 'string' ? { resolver: parsed.resolver } : {}),
+        ...(typeof parsed.committedAt === 'number' ? { committedAt: parsed.committedAt } : {}),
+        ...(typeof parsed.decisionId === 'string' ? { decisionId: parsed.decisionId } : {}),
+        ...(typeof snapshotId === 'string' ? { snapshotId } : {}),
         ...(settled ? { settled } : {}),
         ...(malformed ? { malformed } : {}),
       })
@@ -370,27 +435,35 @@ function textClaims(
  * well-typed, and values are compared only where BOTH witnesses supply the
  * field — a text settle omitting option ids does not disagree with a
  * structured settle's. Omitted fields add no claim; present-but-malformed
- * fields (`optionIds: "B"`, `by: 17`, `at: null`) contradict. */
-function textSettleContradicts(a: SettledBlock, b: SettledBlock): boolean {
-  for (const side of [a, b]) {
-    if (side.optionIds !== undefined && !Array.isArray(side.optionIds)) return true
-    if (side.by !== undefined && typeof side.by !== 'string') return true
-    if (side.at !== undefined && typeof side.at !== 'number') return true
+ * fields (`optionIds: "B"`, `by: 17`, `at: null`) contradict. The
+ * attribution stated beside the settle (resolver, commit time, the decision
+ * named twice) compares the same way as the settle's own block. */
+function textSettleContradicts(a: SettleClaim, b: SettleClaim): boolean {
+  if (a.settled && b.settled) {
+    const blockA = a.settled
+    const blockB = b.settled
+    for (const side of [blockA, blockB]) {
+      if (side.optionIds !== undefined && !Array.isArray(side.optionIds)) return true
+      if (side.by !== undefined && typeof side.by !== 'string') return true
+      if (side.at !== undefined && typeof side.at !== 'number') return true
+    }
+    if (Array.isArray(blockA.optionIds) && Array.isArray(blockB.optionIds)) {
+      // EXACT SET MEMBERSHIP, both directions (review round 9, P1): unique
+      // option ids on each side, equal sets across witnesses — `["A","A"]`
+      // does not stand in for `["A","B"]`, while `["B","A"]` agrees with
+      // `["A","B"]`.
+      const setA = new Set(blockA.optionIds)
+      const setB = new Set(blockB.optionIds)
+      if (setA.size !== blockA.optionIds.length || setB.size !== blockB.optionIds.length) return true
+      if (setA.size !== setB.size) return true
+      for (const id of setA) if (!setB.has(id)) return true
+    }
+    if (blockA.by !== undefined && blockB.by !== undefined && blockA.by !== blockB.by) return true
+    if (blockA.at !== undefined && blockB.at !== undefined && blockA.at !== blockB.at) return true
   }
-  if (Array.isArray(a.optionIds) && Array.isArray(b.optionIds)) {
-    // EXACT SET MEMBERSHIP, both directions (review round 9, P1): unique
-    // option ids on each side, equal sets across witnesses — `["A","A"]`
-    // does not stand in for `["A","B"]`, while `["B","A"]` agrees with
-    // `["A","B"]`.
-    const setA = new Set(a.optionIds)
-    const setB = new Set(b.optionIds)
-    if (setA.size !== a.optionIds.length || setB.size !== b.optionIds.length) return true
-    if (setA.size !== setB.size) return true
-    for (const id of setA) if (!setB.has(id)) return true
-  }
-  if (a.by !== undefined && b.by !== undefined && a.by !== b.by) return true
-  if (a.at !== undefined && b.at !== undefined && a.at !== b.at) return true
-  return false
+  const differ = (field: 'resolver' | 'committedAt' | 'decisionId' | 'snapshotId') =>
+    a[field] !== undefined && b[field] !== undefined && a[field] !== b[field]
+  return differ('resolver') || differ('committedAt') || differ('decisionId') || differ('snapshotId')
 }
 
 /** Map one chopin response to an outbox outcome. Never throws: any defect in
@@ -400,12 +473,22 @@ export function mapChopinOutcome(
   http: number,
   body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined,
   expectedOptionIds: readonly string[] = [],
+  expected: ChopinExpectation = {},
 ): OutboxDispatchOutcome {
-  if (http === 401 || http === 403) {
-    // Chopin checks Origin before credentials, so a 403 can be either — name both.
-    return { kind: 'failed', error: `chopin rejected the request (HTTP ${http} — check the bridge token and the Origin allowlist)` }
+  // Only a 2xx carries evidence. The receiver's contract describes no
+  // other status, so nothing terminal rests on one. A rejected credential
+  // or origin is named — chopin checks Origin before credentials, so a 403
+  // can be either — and stays resumable: nothing was settled, the operator
+  // clears it by fixing configuration, and a failed op is never resent.
+  if (http < 200 || http >= 300) {
+    // A settle that arrived on it keeps its precise reason.
+    const onStatus = genuineSettle(http, body, expectedOptionIds, expected)
+    if (onStatus && !('confirmed' in onStatus)) return { kind: 'unknown', detail: onStatus.rejected }
+    if (http === 401 || http === 403) {
+      return { kind: 'unknown', detail: `chopin rejected the request (HTTP ${http} — check the bridge token and the Origin allowlist)` }
+    }
+    return { kind: 'unknown', detail: `chopin HTTP ${http}` }
   }
-  if (http >= 500) return { kind: 'unknown', detail: `chopin HTTP ${http}` }
   if (!body) return { kind: 'unknown', detail: `chopin returned an unreadable response (HTTP ${http})` }
   // Envelope correlation (review round 2, P1-2): a body that is not the
   // tools/call response — e.g. the initialize reply replayed at us — must
@@ -417,7 +500,7 @@ export function mapChopinOutcome(
   // A JSON-RPC error member at all — even explicit null — means this body
   // carries an error envelope, whatever else it claims (round 3, P1).
   if ('error' in body) return { kind: 'unknown', detail: 'chopin response carried an error envelope' }
-  const settle = genuineSettle(http, body, expectedOptionIds)
+  const settle = genuineSettle(http, body, expectedOptionIds, expected)
   if (settle && !('confirmed' in settle)) {
     // The structured settle claim was recognized and failed verification:
     // the outcome is unknown with the precise reason, whatever the text
@@ -437,11 +520,16 @@ export function mapChopinOutcome(
   // any order.
   const claims: Claim[] = []
   if (settle?.confirmed) {
+    const decision = settle.result.decision as Record<string, unknown>
     claims.push({
       source: 'structured',
       kind: 'settle',
       replayed: settle.result.replayed as boolean,
-      settled: (settle.result.decision as Record<string, unknown>).settled as SettledBlock,
+      resolver: settle.result.resolver,
+      committedAt: settle.result.committedAt,
+      decisionId: settle.result.decisionId,
+      snapshotId: decision.id,
+      settled: decision.settled as SettledBlock,
     })
   }
   if (body.result?.isError === true && structuredCode !== undefined && structured) {
@@ -480,7 +568,7 @@ export function mapChopinOutcome(
       if (a.malformed || other.malformed) {
         return { kind: 'unknown', detail: 'contradictory settle attribution: a witness carried malformed settled fields' }
       }
-      if (a.settled && other.settled && textSettleContradicts(a.settled, other.settled)) {
+      if (textSettleContradicts(a, other)) {
         return { kind: 'unknown', detail: 'contradictory settle attribution between witnesses' }
       }
     }
@@ -497,12 +585,20 @@ export function mapChopinOutcome(
   const textRefusalClaim = claims.find(claim => claim.source === 'text' && claim.kind === 'refusal')
   const refusalClaim = structuredRefusalClaim ?? (body.result?.isError === true ? textRefusalClaim : undefined)
   if (!refusalClaim || refusalClaim.kind !== 'refusal') {
-    return { kind: 'unknown', detail: body.result?.isError === true
-      ? 'chopin error response carried no interpretable refusal'
-      : 'chopin response carried neither a settle nor a typed refusal' }
+    if (body.result?.isError === true) {
+      return { kind: 'unknown', detail: 'chopin error response carried no interpretable refusal' }
+    }
+    // A settle that arrived only as text: the confirmation reads the
+    // structured result, so name what is missing rather than report a
+    // response with nothing recognizable in it.
+    if (claims.some(claim => claim.kind === 'settle')) {
+      return { kind: 'unknown', detail: 'chopin carried the settle only as text; its structured result is missing' }
+    }
+    return { kind: 'unknown', detail: 'chopin response carried neither a settle nor a typed refusal' }
   }
   const message = typeof refusalClaim.message === 'string' ? refusalClaim.message : undefined
   const withMessage = message ? ` — ${message}` : ''
+  const retried = expected.retried === true
   switch (refusalClaim.code) {
     // Recoverable: the condition can clear (an implementation ends, a
     // pause lifts, a collaborator's unsaved edit is saved or dropped,
@@ -514,27 +610,58 @@ export function mapChopinOutcome(
     case "implementation-active":
     case "draft-in-progress":
     case "state-diverged":
-    case "stale":
     case "document-unavailable":
-      return {
-        kind: 'unknown',
-        detail: `chopin cannot act now: ${refusalClaim.code}${refusalClaim.currentRevision !== undefined ? ` (the decision is at revision ${refusalClaim.currentRevision})` : ''}`,
+      return { kind: 'unknown', detail: `chopin cannot act now: ${refusalClaim.code}` }
+    case "stale": {
+      // Chopin returns `stale` for two conditions it does not separate:
+      // another submit holds the decision, or the open revision moved. The
+      // revision it names tells them apart — a moved revision is one the
+      // answer was not made against.
+      const at = refusalClaim.currentRevision
+      const sent = expected.revision
+      if (at !== undefined && sent !== undefined && at === sent) {
+        return { kind: 'unknown', detail: 'chopin cannot act now: stale (another submit holds the decision)' }
       }
-    // Terminal: explicit evidence retry can never change.
+      if (at !== undefined && sent !== undefined) {
+        return { kind: 'unknown', detail: `chopin cannot act now: stale (the decision is at revision ${at}; this answer was made against ${sent})` }
+      }
+      return { kind: 'unknown', detail: `chopin cannot act now: stale${at !== undefined ? ` (the decision is at revision ${at})` : ''}` }
+    }
+    // Nothing was settled and the operator clears it by granting access;
+    // a failed op is never resent, so it stays resumable like a rejected
+    // credential.
+    case "repository-forbidden":
+      return { kind: 'unknown', detail: 'chopin will not let this bridge act on the repository (repository-forbidden) — check the bridge token\'s repository access' }
+    // On a first attempt nothing of ours can hold this op's key, so a
+    // conflict is a genuine one. On a retry chopin also returns it while
+    // another attempt of this same answer is still executing.
     case "idempotency-conflict":
+      return retried
+        ? { kind: 'unknown', detail: 'chopin refused: idempotency-conflict — another attempt of this answer may still be executing' }
+        : { kind: 'failed', error: 'chopin refused: idempotency-conflict' }
+    // Terminal: explicit evidence retry can never change. `invalid-answer`
+    // covers the answer not fitting the decision (a fixed payload stays
+    // invalid), and also two rarer conditions that could clear — a
+    // collaborator's draft chopin cannot read, and a document the answer
+    // would push past its size limit.
     case "unknown-decision":
     case "invalid-answer":
-    case "repository-forbidden":
     case "document-archived":
       return { kind: 'failed', error: `chopin refused: ${refusalClaim.code}${withMessage}` }
-    case "already-settled":
-      // The decision is settled — terminal for this op. Chopin names its
-      // status and who settled it (evidence, not a guess); bounded so a
-      // receiver cannot inflate persisted diagnostics.
-      return {
-        kind: 'failed',
-        error: `chopin refused: already-settled — the decision is ${refusalClaim.status ?? 'no longer open'}${refusalClaim.resolver ? `, settled by ${refusalClaim.resolver}` : ''}${withMessage}`,
+    case "already-settled": {
+      // Chopin names the decision's status and, once settled, who settled
+      // it (evidence, not a guess; bounded so a receiver cannot inflate
+      // persisted diagnostics). On a retry an answered decision may be
+      // this op's own answer: if chopin died between committing it and
+      // completing its ledger, the retry is refused exactly as a stranger's
+      // settle would be, naming the same login. That is not evidence the
+      // answer failed to land, so it stays unknown.
+      const settledAs = `the decision is ${refusalClaim.status ?? 'no longer open'}${refusalClaim.resolver ? `, settled by ${refusalClaim.resolver}` : ''}`
+      if (retried && refusalClaim.status === 'answered') {
+        return { kind: 'unknown', detail: `chopin reports ${settledAs} — an earlier attempt of this answer may be the one that settled it; check the card in chopin before deciding again` }
       }
+      return { kind: 'failed', error: `chopin refused: already-settled — ${settledAs}${withMessage}` }
+    }
     // Anything unrecognized is evidence we cannot interpret — and
     // receiver-supplied diagnostics stay bounded (round 4, P3).
     default:
@@ -565,13 +692,21 @@ export function createChopinOutboxDispatcher(config: ChopinTransportConfig): Out
     if (payload.tool !== 'answer_decision') {
       return { kind: 'failed', error: `persisted op names unexpected tool ${payload.tool}` }
     }
-    const args = payload.arguments as { optionIds?: unknown } | undefined
-    const expectedOptionIds = Array.isArray(args?.optionIds) && args!.optionIds.every(id => typeof id === 'string')
-      ? args!.optionIds as string[]
-      : []
+    const args = payload.arguments as { optionIds?: unknown, decisionId?: unknown, revision?: unknown } | undefined
+    const optionIds = args?.optionIds
+    // An answer this transport could never confirm must not leave. With no
+    // option ids no settle can match the persisted answer, so the op would
+    // take its effect and stay unknown for good.
+    if (!Array.isArray(optionIds) || optionIds.length === 0 || !optionIds.every(id => typeof id === 'string')) {
+      return { kind: 'failed', error: 'persisted op payload carries no option ids this transport can confirm' }
+    }
     try {
       const { http, body } = await chopinToolCall(config, payload.tool, payload.arguments)
-      return mapChopinOutcome(http, body, expectedOptionIds)
+      return mapChopinOutcome(http, body, optionIds as string[], {
+        decisionId: typeof args?.decisionId === 'string' ? args.decisionId : undefined,
+        revision: typeof args?.revision === 'number' ? args.revision : undefined,
+        retried: op.retried,
+      })
     } catch {
       // FIXED diagnostic: exception text has carried credentials before
       // (Headers rejects malformed bearer values with the value in the
