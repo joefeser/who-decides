@@ -518,9 +518,9 @@ export function mapChopinOutcome(
   // tools/call response — e.g. the initialize reply replayed at us, or a
   // server's own request that happens to carry the call's number in the
   // server's id space — must never be interpreted as a settle or a terminal
-  // refusal, whatever codes it carries. Correlated means a response to this
-  // call: one carrying a result or an error.
-  if (body.id !== CALL_ID || body.jsonrpc !== '2.0' || (!('result' in body) && !('error' in body))) {
+  // refusal, whatever codes it carries. A request or notification carries a
+  // `method`; a response never does.
+  if (body.id !== CALL_ID || body.jsonrpc !== '2.0' || 'method' in body) {
     return { kind: 'unknown', detail: 'chopin response is not correlated to the tool call' }
   }
   // A JSON-RPC error member at all — even explicit null — means this body

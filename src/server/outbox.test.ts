@@ -342,6 +342,41 @@ test('an attempt superseded by a forced claim cannot write over the one that too
   }
 })
 
+test('a superseded attempt reports the op as the store holds it, never what it was shown', async () => {
+  // The same forced recovery, with one difference: when the superseded
+  // attempt is released, the receiver hands it a genuine settle. Nothing of
+  // that lands — the op is the forced attempt's now — so it must not be
+  // reported as the op's outcome either, or the operator is told an answer
+  // was recorded that was not.
+  const { engine, dir } = freshEngine()
+  const firstStore = new SqliteRunStore(dir)
+  const secondStore = new SqliteRunStore(dir)
+  try {
+    const runId = await decide(engine)
+    let release: (outcome: OutboxDispatchOutcome) => void = () => {}
+    const held = new Promise<OutboxDispatchOutcome>(resolve => { release = resolve })
+    const first = new Outbox(firstStore).dispatch(runId, () => held)
+    for (let i = 0; i < 200 && (await secondStore.getOutboxOps(runId))[0]!.status !== 'dispatched'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    await new Outbox(secondStore).dispatch(runId, async () => ({ kind: 'unknown', detail: 'response lost', sent: true }), { force: true })
+
+    release({ kind: 'confirmed', result: { status: 'answered' } })
+    const reported = (await first)[0]!
+    assert.deepEqual(reported, {
+      opKey: `wd:${runId}:answer`, kind: 'answer', status: 'unknown', replayed: true,
+      result: { outcome: 'unknown', detail: 'response lost', sent: true },
+    }, 'the superseded attempt reports the op, not the settle it was shown')
+    const op = (await secondStore.getOutboxOps(runId))[0]!
+    assert.equal(op.status, 'unknown')
+    assert.deepEqual(JSON.parse(op.result_json!), { outcome: 'unknown', detail: 'response lost', sent: true })
+  } finally {
+    await firstStore.close()
+    await secondStore.close()
+    await cleanup(dir, engine)
+  }
+})
+
 test('a claim reports the state it replaced, as the store held it', async () => {
   const { engine, dir } = freshEngine()
   let store: SqliteRunStore | undefined

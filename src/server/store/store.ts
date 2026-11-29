@@ -135,14 +135,19 @@ export interface RunStore {
    *
    * A successful claim returns the op's state as the claim replaced it —
    * read in the claim's own transaction, so it is what the store held, never
-   * a state some caller read earlier. A refused claim returns undefined. */
+   * a state some caller read earlier. A refused claim returns undefined. A
+   * claim that finds no row to lock and yet matches one — the op was
+   * inserted between the claim's read and its write — throws
+   * `OUTBOX_CLAIM_RACED_AN_INSERT` with the claim rolled back; it cannot
+   * happen for an op the caller listed before claiming. */
   claimOutboxAttempt(runId: string, opKey: string, owner: string, claimedAt: string, force?: boolean): Promise<OutboxAttemptPrior | undefined>
   /** Per-op result row. Legal transitions: dispatched -> terminal,
    * unknown -> terminal (an explicit receiver response on a retry is
    * evidence, not a guess). Pending ops never resolve; terminal ops are
    * immutable. Only the owner of the live claim resolves an op: an attempt
    * superseded by a forced claim cannot write over the attempt that took
-   * its place. False means the row was not this owner's to resolve. */
+   * its place. False means nothing was written — the row had already ended,
+   * or it is not this owner's to resolve. */
   resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string, owner: string): Promise<boolean>
   /** CAS finalization (decision_required -> resuming): a slower duplicate
    * submission must never drag an already-completed run back to resuming.

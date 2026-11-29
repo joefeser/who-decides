@@ -487,6 +487,11 @@ test('the tools/call response is read out of a stream even when a notification f
   const requestOnly = await rawOutcome(sse([request]))
   assert.equal(requestOnly.kind, 'unknown')
   if (requestOnly.kind === 'unknown') assert.match(requestOnly.detail ?? '', /not correlated/)
+  // A response to the call that carries no payload is correlated and
+  // empty — not uncorrelated.
+  const payloadless = await envelopeOutcome({ jsonrpc: '2.0', id: 2 })
+  if (payloadless.kind !== 'unknown') assert.fail('a payload-less response never resolves')
+  assert.equal(payloadless.detail, 'chopin response carried neither a settle nor a typed refusal')
   // Two different responses to one call are not a body anyone can choose
   // between; the same response twice is one response.
   const other = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { isError: true, structuredContent: { code: 'paused' } } })

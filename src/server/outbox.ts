@@ -69,8 +69,9 @@ export type OutboxDispatcher = (op: {
   retried: boolean
 }) => Promise<OutboxDispatchOutcome>
 
-/** Per-op outcome of a dispatch pass. `replayed: true` means the op was
- * already terminal and its PERSISTED result is echoed untouched. */
+/** Per-op outcome of a dispatch pass. `replayed: true` means the outcome is
+ * the op's persisted state and not this pass's own: an op that had already
+ * ended, or one another attempt owns. */
 export type OutboxOpOutcome = {
   opKey: string
   kind: OutboxOpKind
@@ -169,12 +170,16 @@ export class Outbox {
     // its place.
     const won = await this.runs.resolveOutboxOp(runId, op.op_key, outcome.kind, resultJson, new Date().toISOString(), this.#owner)
     if (!won) {
+      // The op was not this attempt's to resolve: it had already ended, or
+      // another attempt holds it. What this attempt was told is then not the
+      // op's outcome — the row is, whatever the attempt saw. A superseded
+      // attempt may even have been shown a settle; reporting it would tell
+      // the operator the answer was recorded when nothing was.
       const authoritative = (await this.runs.getOutboxOps(runId)).find(row => row.op_key === op.op_key)
-      if (authoritative && (authoritative.status === 'confirmed' || authoritative.status === 'failed')) {
-        return {
-          opKey: op.op_key, kind: op.kind, status: authoritative.status, replayed: true,
-          result: authoritative.result_json === null ? null : JSON.parse(authoritative.result_json),
-        }
+      return {
+        opKey: op.op_key, kind: op.kind, replayed: true,
+        status: !authoritative || authoritative.status === 'dispatched' ? 'in_progress' : authoritative.status,
+        result: !authoritative || authoritative.result_json === null ? null : JSON.parse(authoritative.result_json),
       }
     }
     return {
