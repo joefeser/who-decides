@@ -12,7 +12,7 @@ import { SqliteReceiptStore } from './store/sqlite-receipt-store'
 const env = { schema: 'who-decides.decision-request.v0', sourceSystem: 'chopin', question: 'Continue?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], coordination: { documentId: 'doc', questionId: 'card', revision: 0 }, contextRefs: ['chopin:doc:doc'], digests: [{ algorithm: 'sha256', value: 'a'.repeat(64) }] }
 const settled = { choices: ['yes'], by: 'bridge', at: '2026-11-25T15:25:50.000Z' }
 const snapshot = () => ({ decisions: [{ id: 'card', status: 'reopened', revision: 2, previous: settled, questions: [{ id: 'inner', question: 'Continue?', multiple: false, options: env.options }] }] })
-const result = { status: 'answered', replayed: false, decisionId: 'card', resolver: 'bridge', committedAt: Date.parse(settled.at) / 1000, answers: { inner: ['yes'] }, decision: { id: 'card', status: 'answered', settled: { by: 'bridge', at: Date.parse(settled.at) / 1000, optionIds: ['yes'], answers: { inner: ['yes'] } } } }
+const result = { status: 'answered', replayed: false, decisionId: 'card', resolver: 'bridge', committedAt: Date.parse(settled.at) / 1000, answers: { inner: 'Yes' }, decision: { id: 'card', status: 'answered', settled: { by: 'bridge', at: Date.parse(settled.at) / 1000, optionIds: ['yes'], answers: { inner: 'Yes' } } } }
 const confirmed = { outcome: 'confirmed', result }
 const principal = { principal: 'machine:chopin-bridge', credentialRef: 'machine-token-0123456789abcdef' }
 const channel = { sessionReference: 'op-session-deadbeefdeadbeef', authEventRef: 'op-passcode-login:2026-11-25T00:00:00.000Z' }
