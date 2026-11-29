@@ -443,9 +443,9 @@ test('a settle must be an answered snapshot and the one answered', async () => {
   if (reopened.kind === 'unknown') assert.match(reopened.detail ?? '', /two different statuses/)
 
   // Option ids that match do not make it ours: the settle must name the
-  // decision the op answered. This one is internally consistent and names
-  // another card.
-  const other = await outcomeOf({ structuredContent: answered({ decisionId: 'card-9', decision: decision({ id: 'card-9' }) }) })
+  // decision the op answered. This one is internally consistent, carries
+  // questions of its own, and names another card.
+  const other = await outcomeOf({ structuredContent: answered({ decisionId: 'card-9', decision: decision({ id: 'card-9', questions: [{ id: 'q-other' }] }) }) })
   assert.equal(other.kind, 'unknown')
   if (other.kind === 'unknown') assert.match(other.detail ?? '', /other than the one answered/)
 
@@ -479,9 +479,14 @@ test('the tools/call response is read out of a stream even when a notification f
   if (stray.kind === 'unknown') assert.match(stray.detail ?? '', /not correlated/)
 
   // A server's own request, numbered in the server's id space, is not a
-  // response even when its id is the call's.
+  // response even when its id is the call's — beside the response, and
+  // alone: a stream that carries only that has no response to read, which
+  // is what the outcome must say.
   const request = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'sampling/createMessage', params: {} })
   assert.equal((await rawOutcome(sse([request, settle]))).kind, 'confirmed')
+  const requestOnly = await rawOutcome(sse([request]))
+  assert.equal(requestOnly.kind, 'unknown')
+  if (requestOnly.kind === 'unknown') assert.match(requestOnly.detail ?? '', /not correlated/)
   // Two different responses to one call are not a body anyone can choose
   // between; the same response twice is one response.
   const other = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { isError: true, structuredContent: { code: 'paused' } } })
@@ -551,9 +556,11 @@ test('a settle must name its decision, and must be matchable when the answer nam
   // settle named another decision.
   const args = answerOp().payload.arguments as Record<string, unknown>
   const byQuestion = { ...answerOp(), payload: { tool: 'answer_decision', arguments: { ...args, decisionId: 'q-format' } } }
-  const noQuestions = await outcomeOf({ structuredContent: answered({ decision: decision({ questions: undefined }) }) }, 200, byQuestion)
-  assert.equal(noQuestions.kind, 'unknown')
-  if (noQuestions.kind === 'unknown') assert.match(noQuestions.detail ?? '', /carries no questions/)
+  for (const questions of [undefined, []]) {
+    const noQuestions = await outcomeOf({ structuredContent: answered({ decision: decision({ questions }) }) }, 200, byQuestion)
+    assert.equal(noQuestions.kind, 'unknown', `questions ${JSON.stringify(questions)} must not confirm`)
+    if (noQuestions.kind === 'unknown') assert.match(noQuestions.detail ?? '', /carries no questions/)
+  }
 })
 
 test('a rejected credential is named even when the body looks like a settle', async () => {

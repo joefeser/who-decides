@@ -253,7 +253,6 @@ async function chopinToolCall(
       return { http: call.status, body: undefined }
     }
     body = responses.at(-1)?.value
-      ?? parsed.find(envelope => envelope?.id === CALL_ID)
       ?? (dataLines.length > 0 ? parsed.at(-1) : text.trim().startsWith('{') ? JSON.parse(text) as McpCallResult : undefined)
   } catch {
     return { http: call.status, body: undefined }
@@ -340,10 +339,11 @@ function genuineSettle(
     const named = structured.decisionId === expected.decisionId
       || questions.some(question => plain(question) && question.id === expected.decisionId)
     if (!named) {
-      // A receiver that stops echoing the card's questions would fail every
+      // A receiver that stopped echoing the card's questions would fail every
       // settle that named a question; say that, not that it named another
       // decision.
-      return rejected(structured.decisionId !== expected.decisionId && !Array.isArray(decision.questions)
+      const noQuestions = !Array.isArray(decision.questions) || decision.questions.length === 0
+      return rejected(noQuestions
         ? 'settle evidence carries no questions, so it cannot be matched to the answered question'
         : 'settle evidence names a decision other than the one answered')
     }
@@ -515,10 +515,12 @@ export function mapChopinOutcome(
   }
   if (!body) return { kind: 'unknown', detail: `chopin returned an unreadable response (HTTP ${http})` }
   // Envelope correlation (review round 2, P1-2): a body that is not the
-  // tools/call response — e.g. the initialize reply replayed at us — must
-  // never be interpreted as a settle or a terminal refusal, whatever codes
-  // it carries.
-  if (body.id !== CALL_ID || body.jsonrpc !== '2.0') {
+  // tools/call response — e.g. the initialize reply replayed at us, or a
+  // server's own request that happens to carry the call's number in the
+  // server's id space — must never be interpreted as a settle or a terminal
+  // refusal, whatever codes it carries. Correlated means a response to this
+  // call: one carrying a result or an error.
+  if (body.id !== CALL_ID || body.jsonrpc !== '2.0' || (!('result' in body) && !('error' in body))) {
     return { kind: 'unknown', detail: 'chopin response is not correlated to the tool call' }
   }
   // A JSON-RPC error member at all — even explicit null — means this body

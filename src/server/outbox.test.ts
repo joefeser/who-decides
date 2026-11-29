@@ -271,6 +271,77 @@ test('a retry that may have committed stays unknown', async () => {
   }
 })
 
+test('once an answer has left the wire, the op is a retry from then on', async () => {
+  // An attempt sends and loses the response. The next cannot even reach
+  // chopin — the receiver that lost the response is the one most likely to
+  // refuse the handshake. The one after that finds chopin back, reporting
+  // an answered decision it cannot tell from this op's own answer. An
+  // attempt that sent nothing does not unsend the one before it.
+  const handshake = [
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200, headers: { 'mcp-session-id': 'sess-1' } }),
+    () => new Response(null, { status: 202 }),
+  ]
+  const chopin = scriptedChopin([
+    ...handshake,
+    () => { throw new TypeError('socket hang up') },
+    () => { throw new TypeError('fetch failed') },
+    ...handshake,
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: ALREADY_ANSWERED }), { status: 200 }),
+  ])
+  const transport = createChopinOutboxDispatcher({ baseUrl: 'http://chopin.test', token: 'pat-test', fetchImpl: chopin.fetchImpl })
+  const { engine, dir } = freshEngine(transport)
+  try {
+    const runId = await decide(engine)
+    assert.deepEqual(JSON.parse(ops(dir)[0]!.result_json!), { outcome: 'unknown', detail: 'chopin unreachable', sent: true })
+
+    const before = chopin.calls.length
+    await engine.dispatchBridgeOps(runId, transport)
+    assert.equal(chopin.calls.length - before, 1, 'the refused handshake: one request, and it was not the call')
+    assert.deepEqual(JSON.parse(ops(dir)[0]!.result_json!), { outcome: 'unknown', detail: 'chopin unreachable', sent: true })
+
+    const third = await engine.dispatchBridgeOps(runId, transport)
+    assert.equal(third.outcomes?.[0]?.status, 'unknown')
+    assert.match((JSON.parse(ops(dir)[0]!.result_json!) as { detail: string }).detail, /an earlier attempt of this answer may be the one that settled it/)
+  } finally {
+    await cleanup(dir, engine)
+  }
+})
+
+test('an attempt superseded by a forced claim cannot write over the one that took its place', async () => {
+  // The first attempt hangs after claiming. The operator forces a second,
+  // which sends and loses the response. When the first finally gives up —
+  // having sent nothing — its result must not land on the op, or the op
+  // would be remembered as never sent.
+  const { engine, dir } = freshEngine()
+  const firstStore = new SqliteRunStore(dir)
+  const secondStore = new SqliteRunStore(dir)
+  try {
+    const runId = await decide(engine)
+    let release: (outcome: OutboxDispatchOutcome) => void = () => {}
+    const held = new Promise<OutboxDispatchOutcome>(resolve => { release = resolve })
+    const first = new Outbox(firstStore).dispatch(runId, () => held)
+    for (let i = 0; i < 200 && (await secondStore.getOutboxOps(runId))[0]!.status !== 'dispatched'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal((await secondStore.getOutboxOps(runId))[0]!.status, 'dispatched', 'the first attempt claimed and is in flight')
+
+    await new Outbox(secondStore).dispatch(runId, async op => {
+      assert.equal(op.retried, true, 'an attempt abandoned in flight makes the forced one a retry')
+      return { kind: 'unknown', detail: 'response lost', sent: true }
+    }, { force: true })
+
+    release({ kind: 'unknown', detail: 'chopin unreachable', sent: false })
+    await first
+    const op = (await secondStore.getOutboxOps(runId))[0]!
+    assert.equal(op.status, 'unknown')
+    assert.deepEqual(JSON.parse(op.result_json!), { outcome: 'unknown', detail: 'response lost', sent: true }, 'the forced attempt\'s result stands')
+  } finally {
+    await firstStore.close()
+    await secondStore.close()
+    await cleanup(dir, engine)
+  }
+})
+
 test('a claim reports the state it replaced, as the store held it', async () => {
   const { engine, dir } = freshEngine()
   let store: SqliteRunStore | undefined
@@ -283,7 +354,9 @@ test('a claim reports the state it replaced, as the store held it', async () => 
     assert.equal(await store.claimOutboxAttempt(runId, opKey, 'owner-b', 't2'), undefined)
     assert.equal(await store.claimOutboxAttempt(runId, 'missing-op', 'owner-b', 't2'), undefined)
     const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
-    assert.equal(await store.resolveOutboxOp(runId, opKey, 'unknown', resultJson, 't2b'), true)
+    // Only the owner of the live claim resolves it.
+    assert.equal(await store.resolveOutboxOp(runId, opKey, 'unknown', resultJson, 't2a', 'owner-b'), false)
+    assert.equal(await store.resolveOutboxOp(runId, opKey, 'unknown', resultJson, 't2b', 'owner-a'), true)
     assert.deepEqual(await store.claimOutboxAttempt(runId, opKey, 'owner-b', 't3'), { status: 'unknown', resultJson })
   } finally {
     await store?.close()

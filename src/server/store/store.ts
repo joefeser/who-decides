@@ -140,8 +140,10 @@ export interface RunStore {
   /** Per-op result row. Legal transitions: dispatched -> terminal,
    * unknown -> terminal (an explicit receiver response on a retry is
    * evidence, not a guess). Pending ops never resolve; terminal ops are
-   * immutable. */
-  resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string): Promise<boolean>
+   * immutable. Only the owner of the live claim resolves an op: an attempt
+   * superseded by a forced claim cannot write over the attempt that took
+   * its place. False means the row was not this owner's to resolve. */
+  resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string, owner: string): Promise<boolean>
   /** CAS finalization (decision_required -> resuming): a slower duplicate
    * submission must never drag an already-completed run back to resuming.
    * False means the run already moved on — idempotent success for callers. */

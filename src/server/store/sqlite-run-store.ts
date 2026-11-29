@@ -172,12 +172,14 @@ export class SqliteRunStore implements RunStore {
     }
   }
 
-  async resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string): Promise<boolean> {
+  async resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string, owner: string): Promise<boolean> {
     // Unknown -> terminal is legal (a retry's explicit receiver response is
-    // evidence); pending never resolves; terminal rows are immutable.
+    // evidence); pending never resolves; terminal rows are immutable. The
+    // claim's owner is part of the predicate: an attempt superseded by a
+    // forced claim finds the row held by another and writes nothing.
     const result = this.db
-      .prepare("UPDATE outbox_ops SET status = ?, result_json = ?, resolved_at = ?, claim_owner = NULL, claimed_at = NULL WHERE run_id = ? AND op_key = ? AND status IN ('dispatched', 'unknown')")
-      .run(status, resultJson, resolvedAt, runId, opKey)
+      .prepare("UPDATE outbox_ops SET status = ?, result_json = ?, resolved_at = ?, claim_owner = NULL, claimed_at = NULL WHERE run_id = ? AND op_key = ? AND status IN ('dispatched', 'unknown') AND claim_owner = ?")
+      .run(status, resultJson, resolvedAt, runId, opKey, owner)
     return result.changes > 0
   }
 

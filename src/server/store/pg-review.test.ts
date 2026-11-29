@@ -93,7 +93,9 @@ if (skipWhenNoPostgres('store-review-pg suite')) {
       assert.equal(await store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't2'), undefined)
       assert.equal(await store.claimOutboxAttempt(run.id, 'missing-op', 'owner-b', 't2'), undefined)
       const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
-      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2b'), true)
+      // Only the owner of the live claim resolves it.
+      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2a', 'owner-b'), false)
+      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2b', 'owner-a'), true)
       assert.deepEqual(await store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't3'), { status: 'unknown', resultJson })
     } finally {
       await store.close()
@@ -102,7 +104,8 @@ if (skipWhenNoPostgres('store-review-pg suite')) {
 
   test('a waiting claim reads the state the first claimer committed, not one from before (READ COMMITTED)', async () => {
     const tenant = randomUUID()
-    const store = new PostgresRunStore(pgConfig())
+    const waiter = 'wd-claim-waiter-' + randomUUID().slice(0, 8)
+    const store = new PostgresRunStore(configWithOptions('-c default_transaction_isolation=READ\\ committed', waiter))
     await store.initialize()
     const holder = new Pool(pgConfig())
     const client = await holder.connect()
@@ -120,10 +123,14 @@ if (skipWhenNoPostgres('store-review-pg suite')) {
       await client.query("UPDATE outbox_ops SET status = 'unknown', result_json = $3, claim_owner = NULL WHERE run_id = $1 AND op_key = $2", [run.id, opKey, resultJson])
 
       // The second claimer queues on that row, then reads what was committed.
+      // It is this claimer that must be seen waiting — by its own connection
+      // name — not merely some lock somewhere in the cluster.
       const queued = store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't2')
       let waiting = false
       for (let i = 0; i < 500 && !waiting; i++) {
-        const blocked = await pgQuery("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted")
+        const blocked = await pgQuery(
+          'SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = $1 AND NOT l.granted AND a.application_name = $2',
+          ['transactionid', waiter])
         waiting = Number(blocked.rows[0].n) > 0
         if (!waiting) await delay(10)
       }

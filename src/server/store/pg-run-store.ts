@@ -233,18 +233,27 @@ export class PostgresRunStore implements RunStore {
            AND (claim_owner IS NULL OR claim_owner = $2${force ? ' OR TRUE' : ''})`,
         [claimedAt, owner, claimedAt, runId, opKey],
       )
-      if ((result.rowCount ?? 0) === 0 || !prior.rowCount) return undefined
+      if ((result.rowCount ?? 0) === 0) return undefined
+      if (!prior.rowCount) {
+        // No row was there to lock, and yet the claim matched: the op was
+        // inserted between the two statements. That is not a claim this
+        // caller can be told about — undo it rather than commit a claim
+        // reported as refused.
+        throw new Error('OUTBOX_CLAIM_RACED_AN_INSERT')
+      }
       const row = prior.rows[0] as { status: OutboxOpStatus, result_json: string | null }
       return { status: row.status, resultJson: row.result_json }
     })
   }
 
-  async resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string): Promise<boolean> {
+  async resolveOutboxOp(runId: string, opKey: string, status: 'confirmed' | 'unknown' | 'failed', resultJson: string, resolvedAt: string, owner: string): Promise<boolean> {
     // Unknown -> terminal is legal (a retry's explicit receiver response is
-    // evidence); pending never resolves; terminal rows are immutable.
+    // evidence); pending never resolves; terminal rows are immutable. The
+    // claim's owner is part of the predicate: an attempt superseded by a
+    // forced claim finds the row held by another and writes nothing.
     const result = await this.pool.query(
-      "UPDATE outbox_ops SET status = $1, result_json = $2, resolved_at = $3, claim_owner = NULL, claimed_at = NULL WHERE run_id = $4 AND op_key = $5 AND status IN ('dispatched', 'unknown')",
-      [status, resultJson, resolvedAt, runId, opKey],
+      "UPDATE outbox_ops SET status = $1, result_json = $2, resolved_at = $3, claim_owner = NULL, claimed_at = NULL WHERE run_id = $4 AND op_key = $5 AND status IN ('dispatched', 'unknown') AND claim_owner = $6",
+      [status, resultJson, resolvedAt, runId, opKey, owner],
     )
     return (result.rowCount ?? 0) > 0
   }

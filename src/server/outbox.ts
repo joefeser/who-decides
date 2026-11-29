@@ -28,13 +28,13 @@ export type OutboxDispatchOutcome =
   | { kind: 'failed', error: string }
   | { kind: 'unknown', detail?: string, sent?: boolean }
 
-/** Whether an earlier attempt of an op may have put it on the wire. An
- * attempt that was claimed and never resolved was abandoned in flight, so
- * nothing is known. An attempt that resolved unknown said whether it sent:
- * one that failed before the wire — a rejected handshake, an unreachable
- * receiver — leaves the op on its first attempt. An outcome that does not
- * say is read as sent: the doubt falls on never calling a retry a first
- * attempt. */
+/** Whether an earlier attempt of an op may have put it on the wire, as the
+ * op's persisted state records it. An attempt that was claimed and never
+ * resolved was abandoned in flight, so nothing is known. An attempt that
+ * resolved unknown carries the op's record of whether any attempt of it has
+ * sent: `false` only while none has. An outcome that does not say is read as
+ * sent — the doubt falls on never calling a retry a first attempt — which is
+ * also how rows written before the record existed are read. */
 export function mayHaveLeftWire(prior: OutboxAttemptPrior): boolean {
   if (prior.status === 'dispatched') return true
   if (prior.status !== 'unknown') return false
@@ -44,6 +44,16 @@ export function mayHaveLeftWire(prior: OutboxAttemptPrior): boolean {
   } catch {
     return true
   }
+}
+
+/** The op's record of whether any attempt of it has sent, after this
+ * attempt. It only ever turns true: an attempt that sent cannot be unsent by
+ * a later one that failed before the wire. An attempt that does not say
+ * leaves the record as it was. */
+function sentAfter(prior: OutboxAttemptPrior, outcome: OutboxDispatchOutcome): boolean | undefined {
+  if (outcome.kind !== 'unknown') return undefined
+  if (outcome.sent === true || mayHaveLeftWire(prior)) return true
+  return outcome.sent === false ? false : undefined
 }
 
 /** Transport only: receives the exact persisted payload and reports what
@@ -143,6 +153,7 @@ export class Outbox {
       payload: JSON.parse(op.payload_json),
       retried: mayHaveLeftWire(prior),
     })
+    const sent = sentAfter(prior, outcome)
     const resultJson = JSON.stringify(
       outcome.kind === 'confirmed'
         ? { outcome: 'confirmed', result: outcome.result }
@@ -150,12 +161,13 @@ export class Outbox {
           ? { outcome: 'failed', error: outcome.error }
           : {
             outcome: 'unknown', detail: outcome.detail ?? null,
-            // Whether this attempt sent is what tells a later one whether it
-            // is a retry; it is kept with the outcome it belongs to.
-            ...(outcome.sent === undefined ? {} : { sent: outcome.sent }),
+            ...(sent === undefined ? {} : { sent }),
           },
     )
-    const won = await this.runs.resolveOutboxOp(runId, op.op_key, outcome.kind, resultJson, new Date().toISOString())
+    // Only the attempt holding the claim resolves the op: one that was
+    // superseded by a forced claim cannot write over the attempt that took
+    // its place.
+    const won = await this.runs.resolveOutboxOp(runId, op.op_key, outcome.kind, resultJson, new Date().toISOString(), this.#owner)
     if (!won) {
       const authoritative = (await this.runs.getOutboxOps(runId)).find(row => row.op_key === op.op_key)
       if (authoritative && (authoritative.status === 'confirmed' || authoritative.status === 'failed')) {
