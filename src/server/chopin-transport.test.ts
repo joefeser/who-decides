@@ -266,7 +266,7 @@ test('round-3 probes: error envelopes, settlement+refusal claims, marker-less co
 test('an arrived-but-unparseable response is unreadable, not unreachable', async () => {
   const garbage = fakeChopin([json('this is not json at all')])
   const outcome = await createChopinOutboxDispatcher(config({ fetchImpl: garbage.fetchImpl }))(answerOp())
-  assert.deepEqual(outcome, { kind: 'unknown', detail: 'chopin returned an unreadable response (HTTP 200)' })
+  assert.deepEqual(outcome, { kind: 'unknown', detail: 'chopin returned an unreadable response (HTTP 200)', sent: true })
 })
 
 test('recoverable refusals stay unknown — a committed answer behind them resumes', async () => {
@@ -477,6 +477,89 @@ test('the tools/call response is read out of a stream even when a notification f
   const stray = await rawOutcome(sse([note, JSON.stringify({ jsonrpc: '2.0', id: 7, result: { structuredContent: answered() } })]))
   assert.equal(stray.kind, 'unknown')
   if (stray.kind === 'unknown') assert.match(stray.detail ?? '', /not correlated/)
+
+  // A server's own request, numbered in the server's id space, is not a
+  // response even when its id is the call's.
+  const request = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'sampling/createMessage', params: {} })
+  assert.equal((await rawOutcome(sse([request, settle]))).kind, 'confirmed')
+  // Two different responses to one call are not a body anyone can choose
+  // between; the same response twice is one response.
+  const other = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { isError: true, structuredContent: { code: 'paused' } } })
+  const ambiguous = await rawOutcome(sse([settle, other]))
+  assert.equal(ambiguous.kind, 'unknown')
+  if (ambiguous.kind === 'unknown') assert.match(ambiguous.detail ?? '', /unreadable/)
+  assert.equal((await rawOutcome(sse([settle, settle]))).kind, 'confirmed')
+})
+
+test('an attempt says whether the tools/call left', async () => {
+  // The outbox keeps this with an unknown outcome and reads it back when a
+  // later attempt asks whether the op ever left the wire.
+  // Refused at the handshake itself: one request, and it was not the call.
+  const refusedAtHandshake = fakeChopin([() => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })])
+  const refused = await createChopinOutboxDispatcher(config({ fetchImpl: refusedAtHandshake.fetchImpl }))(answerOp())
+  assert.equal(refused.kind, 'unknown')
+  if (refused.kind === 'unknown') {
+    assert.equal(refused.sent, false)
+    assert.match(refused.detail ?? '', /HTTP 401/)
+  }
+  assert.equal(refusedAtHandshake.calls.length, 1)
+
+  // Unreachable at the handshake: the call is never issued.
+  const unreachableAtHandshake = fakeChopin([() => { throw new TypeError('Failed to parse header value') }])
+  const unreachable = await createChopinOutboxDispatcher(config({ fetchImpl: unreachableAtHandshake.fetchImpl }))(answerOp())
+  assert.deepEqual(unreachable, { kind: 'unknown', detail: 'chopin unreachable', sent: false })
+
+  const afterTheCall = await outcomeOf(refusal({ code: 'paused' }), 503)
+  assert.equal(afterTheCall.kind, 'unknown')
+  if (afterTheCall.kind === 'unknown') assert.equal(afterTheCall.sent, true)
+
+  const lostAfterSending = fakeChopin([
+    json({ jsonrpc: '2.0', id: 1, result: {} }, 200, { 'mcp-session-id': 'sess-1' }),
+    json({ jsonrpc: '2.0' }),
+    () => { throw new TypeError('socket hang up') },
+  ])
+  const lost = await createChopinOutboxDispatcher(config({ fetchImpl: lostAfterSending.fetchImpl }))(answerOp())
+  assert.deepEqual(lost, { kind: 'unknown', detail: 'chopin unreachable', sent: true })
+
+  // An outcome that is not unknown carries no such flag.
+  assert.deepEqual(await outcomeOf({ structuredContent: answered() }), { kind: 'confirmed', result: answered() })
+})
+
+test('a refusal that names a revision keeps it, whichever refusal it is', async () => {
+  const draft = await outcomeOf(refusal({ code: 'draft-in-progress', currentRevision: 4 }))
+  if (draft.kind !== 'unknown') assert.fail('draft-in-progress stays resumable')
+  assert.equal(draft.detail, 'chopin cannot act now: draft-in-progress (the decision is at revision 4)')
+  const bare = await outcomeOf(refusal({ code: 'draft-in-progress' }))
+  if (bare.kind !== 'unknown') assert.fail('draft-in-progress stays resumable')
+  assert.equal(bare.detail, 'chopin cannot act now: draft-in-progress')
+})
+
+test('a settle must name its decision, and must be matchable when the answer named a question', async () => {
+  // Absent on both sides is not agreement: a settle that names no decision
+  // at all is not ours, whatever its questions say.
+  const probe = await outcomeOf({
+    structuredContent: {
+      status: 'answered', replayed: true, resolver: 'joefeser', committedAt: AT,
+      decision: { status: 'answered', questions: [{ id: 'card-1' }], settled: { by: 'joefeser', at: AT, optionIds: [OPTION] } },
+    },
+  })
+  assert.equal(probe.kind, 'unknown')
+  if (probe.kind === 'unknown') assert.match(probe.detail ?? '', /two different decisions/)
+
+  // A receiver that stopped echoing the card's questions would fail every
+  // settle that named a question; the reason must say that, not that the
+  // settle named another decision.
+  const args = answerOp().payload.arguments as Record<string, unknown>
+  const byQuestion = { ...answerOp(), payload: { tool: 'answer_decision', arguments: { ...args, decisionId: 'q-format' } } }
+  const noQuestions = await outcomeOf({ structuredContent: answered({ decision: decision({ questions: undefined }) }) }, 200, byQuestion)
+  assert.equal(noQuestions.kind, 'unknown')
+  if (noQuestions.kind === 'unknown') assert.match(noQuestions.detail ?? '', /carries no questions/)
+})
+
+test('a rejected credential is named even when the body looks like a settle', async () => {
+  const outcome = await outcomeOf({ structuredContent: answered() }, 401)
+  assert.equal(outcome.kind, 'unknown')
+  if (outcome.kind === 'unknown') assert.match(outcome.detail ?? '', /check the bridge token and the Origin allowlist/)
 })
 
 test('a settle that arrives only as text names what is missing', async () => {
@@ -739,7 +822,7 @@ test('a malformed credential cannot construct the dispatcher nor leak through a 
   // once contained the bearer) never reaches persisted state.
   const lost = fakeChopin([() => { throw new TypeError('Failed to parse header value') }])
   const outcome = await createChopinOutboxDispatcher(config({ fetchImpl: lost.fetchImpl }))(answerOp())
-  assert.deepEqual(outcome, { kind: 'unknown', detail: 'chopin unreachable' })
+  assert.deepEqual(outcome, { kind: 'unknown', detail: 'chopin unreachable', sent: false })
 })
 
 test('a rejected credential or origin is named and stays resumable; no other status is evidence', async () => {

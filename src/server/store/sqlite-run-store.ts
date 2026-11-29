@@ -16,7 +16,7 @@
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import type { RunStore, RunRow, NewRun, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow } from './store'
+import type { RunStore, RunRow, NewRun, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 export class SqliteRunStore implements RunStore {
   private readonly db: Database.Database
@@ -146,13 +146,18 @@ export class SqliteRunStore implements RunStore {
       .all(runId) as OutboxOpRow[]
   }
 
-  async claimOutboxAttempt(runId: string, opKey: string, owner: string, claimedAt: string, force = false): Promise<boolean> {
+  async claimOutboxAttempt(runId: string, opKey: string, owner: string, claimedAt: string, force = false): Promise<OutboxAttemptPrior | undefined> {
     // One immediate transaction: the claim is durable in the shared store,
     // so a second instance (or process) sharing this database cannot enter
     // the transport beside a live attempt. Force takes an abandoned claim —
     // the explicit crash-recovery verb, never a guess about liveness.
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      // Read under the same write lock the claim takes: the state returned
+      // is the one the claim replaced, not a caller's earlier snapshot.
+      const prior = this.db
+        .prepare('SELECT status, result_json FROM outbox_ops WHERE run_id = ? AND op_key = ?')
+        .get(runId, opKey) as { status: OutboxOpStatus, result_json: string | null } | undefined
       const changes = this.db
         .prepare(`UPDATE outbox_ops
                   SET status = 'dispatched', dispatched_at = COALESCE(dispatched_at, ?), claim_owner = ?, claimed_at = ?
@@ -160,7 +165,7 @@ export class SqliteRunStore implements RunStore {
                     AND (claim_owner IS NULL OR claim_owner = ?${force ? ' OR 1 = 1' : ''})`)
         .run(claimedAt, owner, claimedAt, runId, opKey, owner).changes
       this.db.exec('COMMIT')
-      return changes > 0
+      return changes > 0 && prior ? { status: prior.status, resultJson: prior.result_json } : undefined
     } catch (err) {
       this.db.exec('ROLLBACK')
       throw err

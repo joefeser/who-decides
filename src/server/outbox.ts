@@ -21,12 +21,30 @@
  * receiver refusal on a retry may resolve it 'failed' — evidence, not a
  * guess. */
 import { randomUUID } from 'node:crypto'
-import type { RunStore, OutboxOpRow, OutboxOpKind, OutboxOpStatus } from './store/store'
+import type { RunStore, OutboxOpRow, OutboxOpKind, OutboxOpStatus, OutboxAttemptPrior } from './store/store'
 
 export type OutboxDispatchOutcome =
   | { kind: 'confirmed', result: unknown }
   | { kind: 'failed', error: string }
-  | { kind: 'unknown', detail?: string }
+  | { kind: 'unknown', detail?: string, sent?: boolean }
+
+/** Whether an earlier attempt of an op may have put it on the wire. An
+ * attempt that was claimed and never resolved was abandoned in flight, so
+ * nothing is known. An attempt that resolved unknown said whether it sent:
+ * one that failed before the wire — a rejected handshake, an unreachable
+ * receiver — leaves the op on its first attempt. An outcome that does not
+ * say is read as sent: the doubt falls on never calling a retry a first
+ * attempt. */
+export function mayHaveLeftWire(prior: OutboxAttemptPrior): boolean {
+  if (prior.status === 'dispatched') return true
+  if (prior.status !== 'unknown') return false
+  if (prior.resultJson === null) return true
+  try {
+    return (JSON.parse(prior.resultJson) as { sent?: unknown }).sent !== false
+  } catch {
+    return true
+  }
+}
 
 /** Transport only: receives the exact persisted payload and reports what
  * the receiver said. It must never rebuild, refresh, or re-derive any part
@@ -108,11 +126,14 @@ export class Outbox {
     // The durable claim covers every non-terminal state: a live attempt by
     // this or another instance owns the wire, and a crashed one leaves the
     // claim behind for the explicit force recovery — never an instant
-    // re-entry that could send beside a live attempt.
-    const claimed = await this.runs.claimOutboxAttempt(
+    // re-entry that could send beside a live attempt. The claim reports the
+    // op's state as it replaced it; whether this is a retry is read from
+    // that, never from the row this pass listed earlier, which another
+    // instance's whole attempt may already have overtaken.
+    const prior = await this.runs.claimOutboxAttempt(
       runId, op.op_key, this.#owner, new Date().toISOString(), force,
     )
-    if (!claimed) {
+    if (!prior) {
       return { opKey: op.op_key, kind: op.kind, status: 'in_progress', replayed: false, result: null }
     }
     const outcome = await dispatcher({
@@ -120,16 +141,19 @@ export class Outbox {
       kind: op.kind,
       targetSystem: op.target_system,
       payload: JSON.parse(op.payload_json),
-      // The row's status before this claim: anything other than a
-      // never-sent op means an earlier attempt already left.
-      retried: op.status !== 'pending',
+      retried: mayHaveLeftWire(prior),
     })
     const resultJson = JSON.stringify(
       outcome.kind === 'confirmed'
         ? { outcome: 'confirmed', result: outcome.result }
         : outcome.kind === 'failed'
           ? { outcome: 'failed', error: outcome.error }
-          : { outcome: 'unknown', detail: outcome.detail ?? null },
+          : {
+            outcome: 'unknown', detail: outcome.detail ?? null,
+            // Whether this attempt sent is what tells a later one whether it
+            // is a retry; it is kept with the outcome it belongs to.
+            ...(outcome.sent === undefined ? {} : { sent: outcome.sent }),
+          },
     )
     const won = await this.runs.resolveOutboxOp(runId, op.op_key, outcome.kind, resultJson, new Date().toISOString())
     if (!won) {

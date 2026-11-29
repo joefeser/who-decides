@@ -8,6 +8,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import Database from 'better-sqlite3'
 import { ConsoleEngine } from './state'
+import { Outbox, mayHaveLeftWire } from './outbox'
+import { createChopinOutboxDispatcher } from './chopin-transport'
+import { SqliteRunStore } from './store/sqlite-run-store'
 import type { OutboxDispatcher, OutboxDispatchOutcome } from './outbox'
 import type { OutboxOpRow } from './store/store'
 
@@ -185,6 +188,152 @@ test('the dispatcher learns whether an earlier wire attempt already left', async
   } finally {
     await cleanup(dir, engine)
   }
+})
+
+/** A chopin scripted one response per request, in order; records every method it saw. */
+function scriptedChopin(script: Array<() => Response>) {
+  const calls: string[] = []
+  const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+    calls.push((JSON.parse(String(init?.body)) as { method: string }).method)
+    return script.shift()!()
+  }) as unknown as typeof fetch
+  return { calls, fetchImpl }
+}
+
+const ALREADY_ANSWERED = {
+  isError: true,
+  structuredContent: { code: 'already-settled', status: 'answered', resolver: 'joefeser' },
+  content: [{ type: 'text', text: JSON.stringify({ code: 'already-settled', status: 'answered', resolver: 'joefeser' }) }],
+}
+
+test('an attempt refused before the wire leaves the op on its first attempt', async () => {
+  // A rejected handshake sends nothing. Once the token is fixed, a refusal
+  // that names an answered decision is someone else's settle for certain —
+  // no answer of this op ever left — and must resolve as it would on any
+  // first attempt, not as a retry that may have committed.
+  const chopin = scriptedChopin([
+    () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200, headers: { 'mcp-session-id': 'sess-1' } }),
+    () => new Response(null, { status: 202 }),
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: ALREADY_ANSWERED }), { status: 200 }),
+  ])
+  const transport = createChopinOutboxDispatcher({ baseUrl: 'http://chopin.test', token: 'pat-test', fetchImpl: chopin.fetchImpl })
+  const { engine, dir } = freshEngine(transport)
+  try {
+    const runId = await decide(engine)
+    assert.deepEqual(chopin.calls, ['initialize'], 'the transport saw only the handshake — no tools/call left')
+    let op = ops(dir)[0]!
+    assert.equal(op.status, 'unknown')
+    assert.deepEqual(JSON.parse(op.result_json!), {
+      outcome: 'unknown',
+      detail: 'chopin rejected the request (HTTP 401 — check the bridge token and the Origin allowlist)',
+      sent: false,
+    })
+
+    const resumed = await engine.dispatchBridgeOps(runId, transport)
+    assert.equal(resumed.outcomes?.[0]?.status, 'failed')
+    op = ops(dir)[0]!
+    assert.equal(op.status, 'failed')
+    assert.equal((JSON.parse(op.result_json!) as { error: string }).error, 'chopin refused: already-settled — the decision is answered, settled by joefeser')
+    assert.deepEqual(chopin.calls.slice(1), ['initialize', 'notifications/initialized', 'tools/call'])
+  } finally {
+    await cleanup(dir, engine)
+  }
+})
+
+test('a retry that may have committed stays unknown', async () => {
+  // The other side of it: an attempt that did send and lost its response
+  // makes the next one a retry, and the same refusal then stays unknown —
+  // it may be this op's own answer.
+  const chopin = scriptedChopin([
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200, headers: { 'mcp-session-id': 'sess-1' } }),
+    () => new Response(null, { status: 202 }),
+    () => new Response('gone', { status: 502 }),
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200, headers: { 'mcp-session-id': 'sess-1' } }),
+    () => new Response(null, { status: 202 }),
+    () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 2, result: ALREADY_ANSWERED }), { status: 200 }),
+  ])
+  const transport = createChopinOutboxDispatcher({ baseUrl: 'http://chopin.test', token: 'pat-test', fetchImpl: chopin.fetchImpl })
+  const { engine, dir } = freshEngine(transport)
+  try {
+    const runId = await decide(engine)
+    let op = ops(dir)[0]!
+    assert.equal(op.status, 'unknown')
+    assert.equal((JSON.parse(op.result_json!) as { sent: boolean }).sent, true, 'the tools/call left')
+
+    const resumed = await engine.dispatchBridgeOps(runId, transport)
+    assert.equal(resumed.outcomes?.[0]?.status, 'unknown')
+    op = ops(dir)[0]!
+    assert.equal(op.status, 'unknown')
+    assert.match((JSON.parse(op.result_json!) as { detail: string }).detail, /an earlier attempt of this answer may be the one that settled it/)
+  } finally {
+    await cleanup(dir, engine)
+  }
+})
+
+test('a claim reports the state it replaced, as the store held it', async () => {
+  const { engine, dir } = freshEngine()
+  let store: SqliteRunStore | undefined
+  try {
+    const runId = await decide(engine)
+    store = new SqliteRunStore(dir)
+    const opKey = `wd:${runId}:answer`
+    assert.deepEqual(await store.claimOutboxAttempt(runId, opKey, 'owner-a', 't1'), { status: 'pending', resultJson: null })
+    // Held by owner-a: another owner is refused and learns nothing.
+    assert.equal(await store.claimOutboxAttempt(runId, opKey, 'owner-b', 't2'), undefined)
+    assert.equal(await store.claimOutboxAttempt(runId, 'missing-op', 'owner-b', 't2'), undefined)
+    const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
+    assert.equal(await store.resolveOutboxOp(runId, opKey, 'unknown', resultJson, 't2b'), true)
+    assert.deepEqual(await store.claimOutboxAttempt(runId, opKey, 'owner-b', 't3'), { status: 'unknown', resultJson })
+  } finally {
+    await store?.close()
+    await cleanup(dir, engine)
+  }
+})
+
+test('a stale snapshot cannot make a retry look like a first attempt', async () => {
+  // A second instance lists a run's ops and its pass is delayed. In that
+  // time the first instance sends the answer and loses the response. The
+  // second instance's claim then succeeds — the row is unknown with no
+  // owner — and what it must be told is what the store held at the claim,
+  // not what that instance listed before.
+  const { engine, dir } = freshEngine()
+  const first = new SqliteRunStore(dir)
+  const second = new SqliteRunStore(dir)
+  try {
+    const runId = await decide(engine)
+    const listed = await second.getOutboxOps(runId)
+    assert.equal(listed[0]!.status, 'pending', 'as the second instance listed it')
+
+    await new Outbox(first).dispatch(runId, async () => ({ kind: 'unknown', detail: 'response lost', sent: true }))
+    assert.equal((await second.getOutboxOps(runId))[0]!.status, 'unknown')
+
+    const stillHoldingTheOldList = Object.create(second) as SqliteRunStore
+    stillHoldingTheOldList.getOutboxOps = async () => listed
+    const seen: boolean[] = []
+    await new Outbox(stillHoldingTheOldList).dispatch(runId, async op => {
+      seen.push(op.retried)
+      return { kind: 'unknown', detail: 'response lost again', sent: true }
+    })
+    assert.deepEqual(seen, [true], 'the claim said the op was unknown, so this is a retry')
+  } finally {
+    await first.close()
+    await second.close()
+    await cleanup(dir, engine)
+  }
+})
+
+test('whether an earlier attempt may have left is read from its outcome', () => {
+  assert.equal(mayHaveLeftWire({ status: 'pending', resultJson: null }), false)
+  // Claimed and never resolved: abandoned in flight, nothing is known.
+  assert.equal(mayHaveLeftWire({ status: 'dispatched', resultJson: null }), true)
+  assert.equal(mayHaveLeftWire({ status: 'unknown', resultJson: '{"outcome":"unknown","detail":"handshake rejected","sent":false}' }), false)
+  assert.equal(mayHaveLeftWire({ status: 'unknown', resultJson: '{"outcome":"unknown","detail":"response lost","sent":true}' }), true)
+  // An outcome that does not say, or cannot be read, counts as sent: the
+  // doubt falls on never calling a retry a first attempt.
+  assert.equal(mayHaveLeftWire({ status: 'unknown', resultJson: '{"outcome":"unknown","detail":"no response before disconnect"}' }), true)
+  assert.equal(mayHaveLeftWire({ status: 'unknown', resultJson: null }), true)
+  assert.equal(mayHaveLeftWire({ status: 'unknown', resultJson: 'not json' }), true)
 })
 
 test('same-key retry returns the original result when the receiver confirms', async () => {

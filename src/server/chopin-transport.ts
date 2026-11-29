@@ -25,10 +25,13 @@
  *    answer can never land.
  *  - a bridge chopin will not act for (HTTP 401/403, repository-forbidden)
  *    → unknown. Nothing was settled, and the operator clears it by fixing
- *    configuration; a failed op is terminal and could never be resent.
+ *    configuration; a failed op is terminal and could never be resent. An
+ *    attempt refused before the tools/call left says so (`sent: false`),
+ *    so the outbox does not remember it as one that might have.
  *  - refusals a retry cannot tell from its own committed answer
  *    (already-settled for an answered decision, idempotency-conflict) →
- *    unknown on a retry, failed on a first attempt.
+ *    unknown on a retry, failed on a first attempt. Whether it is a retry
+ *    is the outbox's to say, from the claim that admitted the attempt.
  *  - unrepairable, explicit terminal evidence (unknown-decision,
  *    invalid-answer, document-archived) → failed
  *  - uninterpreted receiver responses (unrecognized codes, unparseable
@@ -177,11 +180,14 @@ function refusalOf(source: RefusalClaim['source'], value: Record<string, unknown
 }
 
 /** One MCP round trip: initialize → initialized → tools/call, SSE framing
- * stripped. Session binding follows chopin's initialize response header. */
+ * stripped. Session binding follows chopin's initialize response header.
+ * `wire.sent` turns true the moment the tools/call request is issued, so a
+ * caller that loses the outcome can say whether the op left at all. */
 async function chopinToolCall(
   config: ChopinTransportConfig,
   tool: string,
   args: unknown,
+  wire: { sent: boolean },
 ): Promise<{ http: number, body: (McpCallResult & { id?: unknown }) | undefined }> {
   const fetchImpl = config.fetchImpl ?? fetch
   const base = config.baseUrl.replace(/\/$/, '')
@@ -211,6 +217,7 @@ async function chopinToolCall(
       signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
     }).catch(() => {})
   }
+  wire.sent = true
   const call = await fetchImpl(`${base}/mcp`, {
     method: 'POST',
     headers: session ? { ...headers, 'mcp-session-id': session } : headers,
@@ -224,22 +231,30 @@ async function chopinToolCall(
   let body: (McpCallResult & { id?: unknown, jsonrpc?: unknown }) | undefined
   try {
     const dataLines = text.split('\n').filter(line => line.startsWith('data:'))
-    // An SSE stream can carry notifications beside the response. The body
-    // read is the one correlated to this call; a stream without it keeps
-    // its last event, so the correlation check below still reports it.
-    const envelopes = dataLines.map(line => {
+    // An SSE stream can carry notifications beside the response, and a
+    // server's own request numbered in the server's id space. The body read
+    // is a RESPONSE correlated to this call — one carrying a result or an
+    // error — never a request; two different responses to one call are not
+    // a body anyone can choose between. A stream without a correlated
+    // response keeps its last event, so the correlation check still
+    // reports it.
+    const parsed = dataLines.map(line => {
       try {
         return JSON.parse(line.slice(5).trim()) as McpCallResult & { id?: unknown }
       } catch {
         return undefined
       }
     })
-    body = envelopes.find(envelope => envelope?.id === CALL_ID)
-      ?? (dataLines.length > 0
-        ? envelopes.at(-1)
-        : text.trim().startsWith('{')
-        ? JSON.parse(text) as McpCallResult
-        : undefined)
+    const isResponse = (value: unknown) => plain(value) && ('result' in value || 'error' in value)
+    const responses = dataLines
+      .map((line, index) => ({ line, value: parsed[index] }))
+      .filter(entry => entry.value?.id === CALL_ID && isResponse(entry.value))
+    if (new Set(responses.map(entry => entry.line)).size > 1) {
+      return { http: call.status, body: undefined }
+    }
+    body = responses.at(-1)?.value
+      ?? parsed.find(envelope => envelope?.id === CALL_ID)
+      ?? (dataLines.length > 0 ? parsed.at(-1) : text.trim().startsWith('{') ? JSON.parse(text) as McpCallResult : undefined)
   } catch {
     return { http: call.status, body: undefined }
   }
@@ -300,7 +315,9 @@ function genuineSettle(
   if (typeof by !== 'string' || by.trim().length === 0 || typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) {
     return rejected('settle evidence lacks a verifiable actor or timestamp')
   }
-  if (structured.decisionId !== decision.id) {
+  // The decision is named twice. Both names must be there: absent on both
+  // sides is not agreement.
+  if (typeof structured.decisionId !== 'string' || structured.decisionId.length === 0 || structured.decisionId !== decision.id) {
     return rejected('settle evidence names two different decisions')
   }
   if (structured.resolver !== by) {
@@ -323,7 +340,12 @@ function genuineSettle(
     const named = structured.decisionId === expected.decisionId
       || questions.some(question => plain(question) && question.id === expected.decisionId)
     if (!named) {
-      return rejected('settle evidence names a decision other than the one answered')
+      // A receiver that stops echoing the card's questions would fail every
+      // settle that named a question; say that, not that it named another
+      // decision.
+      return rejected(structured.decisionId !== expected.decisionId && !Array.isArray(decision.questions)
+        ? 'settle evidence carries no questions, so it cannot be matched to the answered question'
+        : 'settle evidence names a decision other than the one answered')
     }
   }
   const optionIds = settled.optionIds
@@ -477,16 +499,18 @@ export function mapChopinOutcome(
 ): OutboxDispatchOutcome {
   // Only a 2xx carries evidence. The receiver's contract describes no
   // other status, so nothing terminal rests on one. A rejected credential
-  // or origin is named — chopin checks Origin before credentials, so a 403
-  // can be either — and stays resumable: nothing was settled, the operator
-  // clears it by fixing configuration, and a failed op is never resent.
+  // or origin is named whatever else the body carries — chopin checks
+  // Origin before credentials, so a 403 can be either — and stays
+  // resumable: nothing was settled, the operator clears it by fixing
+  // configuration, and a failed op is never resent.
   if (http < 200 || http >= 300) {
-    // A settle that arrived on it keeps its precise reason.
-    const onStatus = genuineSettle(http, body, expectedOptionIds, expected)
-    if (onStatus && !('confirmed' in onStatus)) return { kind: 'unknown', detail: onStatus.rejected }
     if (http === 401 || http === 403) {
       return { kind: 'unknown', detail: `chopin rejected the request (HTTP ${http} — check the bridge token and the Origin allowlist)` }
     }
+    // A settle that arrived on any other such status keeps its precise
+    // reason; a refusal on one is not evidence of anything.
+    const onStatus = genuineSettle(http, body, expectedOptionIds, expected)
+    if (onStatus && !('confirmed' in onStatus)) return { kind: 'unknown', detail: onStatus.rejected }
     return { kind: 'unknown', detail: `chopin HTTP ${http}` }
   }
   if (!body) return { kind: 'unknown', detail: `chopin returned an unreadable response (HTTP ${http})` }
@@ -611,7 +635,10 @@ export function mapChopinOutcome(
     case "draft-in-progress":
     case "state-diverged":
     case "document-unavailable":
-      return { kind: 'unknown', detail: `chopin cannot act now: ${refusalClaim.code}` }
+      return {
+        kind: 'unknown',
+        detail: `chopin cannot act now: ${refusalClaim.code}${refusalClaim.currentRevision !== undefined ? ` (the decision is at revision ${refusalClaim.currentRevision})` : ''}`,
+      }
     case "stale": {
       // Chopin returns `stale` for two conditions it does not separate:
       // another submit holds the decision, or the open revision moved. The
@@ -700,18 +727,24 @@ export function createChopinOutboxDispatcher(config: ChopinTransportConfig): Out
     if (!Array.isArray(optionIds) || optionIds.length === 0 || !optionIds.every(id => typeof id === 'string')) {
       return { kind: 'failed', error: 'persisted op payload carries no option ids this transport can confirm' }
     }
+    // The outbox keeps `sent` with an unknown outcome and reads it back when
+    // a later attempt asks whether this op ever left: an attempt refused at
+    // the handshake sends nothing, and must not be remembered as one that
+    // might have.
+    const wire = { sent: false }
     try {
-      const { http, body } = await chopinToolCall(config, payload.tool, payload.arguments)
-      return mapChopinOutcome(http, body, optionIds as string[], {
+      const { http, body } = await chopinToolCall(config, payload.tool, payload.arguments, wire)
+      const outcome = mapChopinOutcome(http, body, optionIds as string[], {
         decisionId: typeof args?.decisionId === 'string' ? args.decisionId : undefined,
         revision: typeof args?.revision === 'number' ? args.revision : undefined,
         retried: op.retried,
       })
+      return outcome.kind === 'unknown' ? { ...outcome, sent: wire.sent } : outcome
     } catch {
       // FIXED diagnostic: exception text has carried credentials before
       // (Headers rejects malformed bearer values with the value in the
       // message) and the outbox persists details into publicly readable state.
-      return { kind: 'unknown', detail: 'chopin unreachable' }
+      return { kind: 'unknown', detail: 'chopin unreachable', sent: wire.sent }
     }
   }
 }
