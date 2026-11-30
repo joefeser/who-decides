@@ -67,8 +67,9 @@ The proof refuses to proceed unless a non-loopback TCP connection fails with an 
 6. SIGKILL of both apps, waiting for the dead writer's normal 30-second lease expiry, then exact-payload retry.
 7. Exactly two answer wire attempts, one settlement, and a duplicate-resume probe with no third dispatch.
 8. A fresh worker process reading the settled card.
-9. A separate rejection, with its chosen option preserved (three total wire attempts for two independent decisions).
-10. Stopped backup/restore into a new directory, then reading the same settlement and confirmed outbox state.
+9. An authenticated synthetic browser-protocol reopen, a fresh unanswered cycle, restart while pending, then re-answer with a new delivery key.
+10. A separate rejection, with its chosen option preserved (four total wire attempts for three settlements).
+11. Stopped backup/restore into a new directory, then reading the same settlement and confirmed outbox state.
 
 The private `result.json` records the script/input hashes and observed checks. Logs and credentials remain in the ignored proof directory. This is synthetic acceptance through real application routes, **not human sign-off**, and not proof that a migration was performed. The current intake does not yet deduplicate a lost intake response across a worker crash; the automated worker persists its returned run ID before exiting. That separate recovery window remains a follow-up, not an exactly-once intake claim.
 
@@ -78,7 +79,7 @@ Chopin uses a versioned, Bun-version-bound checkpoint in SQLite, limited to 64 M
 
 Stop both applications before copying databases, identity files, and encryption keys. Do not copy a live SQLite main file without its WAL. Keep backup permissions private. The proof verifies a stopped backup and restore. Preserve the encryption key to retain browser sessions; rotating the local principal secret invalidates that principal's earlier signed session credentials on restart.
 
-Offline authoring validates document syntax and explicit visuals. It skips the hosted model's editorial recommendation of where a visual should be added. This is reported as a distinct offline policy, not as a successful model assessment. Hosted Planner/AI execution and connector provisioning remain disabled/not qualified in this profile.
+The November 29 upstream integration removed the retired visual-admission subsystem. Local mode does not claim a hosted model assessment. Hosted Planner/AI execution and connector provisioning remain disabled/not qualified in this profile.
 
 ## Human check before migration work
 

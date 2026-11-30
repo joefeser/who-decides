@@ -1,6 +1,6 @@
 # Customer-local modernization PoC
 
-Status: planned. Local foundation proof comes first. Prepared November 24, 2026.
+Status: local foundations implemented; human answer/reopen/re-answer accepted November 30, 2026. M2 remains open for a complete browser/backend network-attempt audit. Migration remains deferred.
 
 ## Objective
 
@@ -32,7 +32,7 @@ Record current behavior and planned changes in each repository. The owner's Nove
 
 Chopin gets an explicit local-only identity/workspace profile and a SQLite adapter behind existing interfaces. GitHub installation, repository-role, token renewal, repository tools, and publication assumptions need an inventory. Local workspace permissions replace those dependencies in this profile.
 
-Preserve atomic document/decision commits, revision conflicts, idempotent operation IDs, writer exclusion, leases/fencing as applicable, and crash recovery. Define the supported single-host concurrency and backup/restore procedure. SQLite is an implementation milestone rather than a current Chopin capability.
+Preserve atomic document/decision commits, revision conflicts, idempotent operation IDs, writer exclusion, leases/fencing as applicable, and crash recovery. Define the supported single-host concurrency and backup/restore procedure. The PoC SQLite adapter is implemented and restart-tested; its 64 MiB checkpoint and runtime-version limits remain explicit.
 
 Who-Decides uses its existing SQLite support, authenticated private reads, and local Chopin machine credentials. Use explicit profile selection so historical public demo behavior and the new private profile are accurately documented.
 
@@ -73,8 +73,8 @@ Chopin and Who-Decides branches start at fresh origin/dev in isolated worktrees.
 ## Documentation reconciliation
 
 - Chopin AUTH_MODE=local currently means GitHub device login. Use a distinct explicit profile name for offline behavior and document the difference.
-- Chopin currently has only a PostgreSQL runtime adapter. Update this statement when SQLite actually lands.
-- Who-Decides currently exposes demo evidence publicly. Update private-profile read semantics together with route enforcement.
+- Chopin retains PostgreSQL and now has an explicitly selected SQLite adapter on the PoC branch.
+- Who-Decides private-local evidence reads require operator authentication; the historical demo profile remains separate.
 - Who-Decides local-owner continuation candidate authorizes a fixed model-free observation. Reuse suitable primitives without claiming that candidate already permits arbitrary worker execution.
 - The earlier C3 identity exclusion is a historical scope decision. Add a scoped supersession note where the original record is located; the owner-supplied excerpt alone does not establish its file location.
 - TraceMap's historical Base44 implementation-state header still says review pending while later issue receipts report delivery. Reconcile individual entries against linked PRs, while keeping downstream acceptance gaps explicit.
@@ -94,9 +94,18 @@ Discuss any broader product-policy deletion or ambiguous historical ruling with 
 
 ## Branch baseline
 
-Planning branch `codex/local-modernization-poc` starts from `origin/dev` at `81391a51d499e22fa10bea2a0a224ee8f468fd55`. Implementation and M2 acceptance are pending. The linked tracker holds the shareable plan while this document is under development.
+Planning branch `codex/local-modernization-poc` starts from `origin/dev` at `81391a51d499e22fa10bea2a0a224ee8f468fd55`. Implementation is present on the PoC branch; M2 network-attempt qualification remains pending. The linked tracker holds the shareable plan while this document is under development.
 
 
 ## Implementation checkpoint — November 24, 2026
 
 Private evidence reads, loopback-only bridge transport, and a foreground local supervisor are implemented on this branch. The automated HTTP proof passed pending-decision restart, abrupt crash after a committed answer with its reply lost, exact-payload retry, worker restart, and stopped backup/restore with OS egress denied. The proof uses a synthetic operator, not human acceptance. See [setup and proof commands](private-local-setup.md). Migration stays deferred; lost-response recovery during initial intake is still a follow-up.
+
+
+## November 30 human acceptance and next gate
+
+Joe completed the fresh local browser walkthrough and reported completion. Readback confirmed an initial Approve, human reopen, and a second Approve, with separate confirmed delivery keys. Chopin retained the attributed previous answer; Who-Decides archived the first run and retained the second as current. Both applications were subsequently restarted against the same data directory; both saved receipt payloads were byte-equivalent before and after, and Chopin retained the same current/previous settlements. No new answer was submitted by the agent.
+
+This closes the human-interaction uncertainty, not every item in M2. The OS-denied synthetic proof establishes backend egress enforcement. It does not by itself establish that every browser/backend path made zero external dependency attempts. Finish a bounded network-attempt audit before closing #43 or beginning #44/#952. Do not relabel the existing synthetic receipt as a human receipt. See [validation](private-local-validation.md).
+
+Next audit requirements: observe both browser tabs and both backend processes during sign-in, card read, decision delivery, reopen observation and restart; test the observer with a deliberate identifiable denied probe; retain destinations/counts/outcomes without credentials or request bodies; distinguish expected probe attempts from application dependencies; bind any derived machine-readable receipt to exact generator and bounded-input hashes. Missing observer coverage remains unknown, not zero. Keep the lab outside collection scope.
