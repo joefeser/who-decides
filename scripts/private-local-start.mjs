@@ -24,9 +24,12 @@ const c = 'http://127.0.0.1:18798', w = 'http://127.0.0.1:13100'
 const common = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' }
 const policy = '(version 1)(allow default)(deny network*)(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))(allow network-bind (local ip "localhost:*"))'
 if (process.platform !== 'darwin') throw Error('This supervisor currently uses the tested macOS sandbox. Port the OS egress control before running on another platform.')
+const audit = process.env.POC_NETWORK_AUDIT_DIR ? path.resolve(process.env.POC_NETWORK_AUDIT_DIR) : undefined
+const observer = path.resolve('scripts/network-audit/preload.cjs')
+const auditEnv = audit ? { POC_NETWORK_AUDIT_DIR: audit } : {}
 const children = []
 function start(command, cwd, env) {
-  const child = spawn('/usr/bin/sandbox-exec', ['-p', policy, ...command], { cwd, env: { ...common, ...env }, stdio: 'inherit' })
+  const child = spawn('/usr/bin/sandbox-exec', ['-p', policy, ...command], { cwd, env: { ...common, ...auditEnv, ...env }, stdio: 'inherit' })
   children.push(child)
   child.once('error', () => { process.exitCode = 1; stop() })
   child.once('exit', code => { if (code) process.exitCode = code; stop() })
@@ -42,12 +45,12 @@ function stop() {
   timer.unref()
 }
 process.on('SIGINT', stop); process.on('SIGTERM', stop)
-start([process.env.LOCAL_PROOF_BUN, 'apps/server/src/main.ts'], chopin, {
+start([process.env.LOCAL_PROOF_BUN, ...(audit ? ['--preload', observer] : []), 'apps/server/src/main.ts'], chopin, {
   AUTH_MODE: 'offline', AGENT: 'off', BACKGROUND_JOBS: 'off', STORAGE_DRIVER: 'sqlite', SQLITE_PATH: path.join(dir, 'chopin.sqlite'),
   SESSION_ENCRYPTION_KEY: secrets.key, CHOPIN_OFFLINE_DIRECTORY: path.join(dir, 'directory.json'), SERVER_HOST: '127.0.0.1', PORT: '18798', APP_ORIGIN: c,
   EXTERNAL_COORDINATION: 'on', COORDINATION_APPROVERS: 'bridge',
 })
-start([process.execPath, 'node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', '13100'], process.cwd(), {
+start([process.execPath, ...(audit ? ['--require', observer] : []), 'node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', '13100'], process.cwd(), {
   WD_PROFILE: 'private-local', WD_STORE: 'sqlite', WD_CONSOLE_DIR: path.join(dir, 'wd'), WD_OPERATOR_PASSCODE_HASH: hash(secrets.operator),
   WD_BRIDGE_TOKEN_HASH: hash(secrets.intake), WD_CHOPIN_URL: c, WD_CHOPIN_ORIGIN: c, WD_CHOPIN_TOKEN_FILE: path.join(dir, 'bridge-token.txt'),
 })
