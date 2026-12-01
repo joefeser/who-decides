@@ -71,3 +71,8 @@ Owner report: completed the fresh local browser answer/reopen/re-answer walkthro
 After the owner's report, both PoC servers were gracefully restarted against `.tmp/private-local-20261130`. A read-only comparison of ordered outbox run/key/status/result records before and after matched exactly. The supported Chopin snapshot returned the same current and previous settlements. These observations qualify the human flow and subsequent retained-state restart, not an additional human choice or migration authorization. Original and new walkthrough databases remain separate; the lab was untouched.
 
 The script's `humanAcceptance: pending` output is a deliberate static reminder to record owner observations separately. This section is that separate record. Complete network-attempt observation is still outstanding under #43; neither a lack of errors in application logs nor OS egress denial proves zero attempted external dependencies.
+
+
+## December 1 audit follow-up
+
+See [the bounded network audit](private-local-network-audit.md) for the GitHub avatar defect, repair, repeated zero-external-destination observation, and explicit remaining acceptance gaps. Who-Decides #42 qualifies for closure; Chopin #1/#2 and M2 #43 remain open. No migration is authorized by these results.

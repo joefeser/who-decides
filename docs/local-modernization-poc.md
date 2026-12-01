@@ -109,3 +109,8 @@ Joe completed the fresh local browser walkthrough and reported completion. Readb
 This closes the human-interaction uncertainty, not every item in M2. The OS-denied synthetic proof establishes backend egress enforcement. It does not by itself establish that every browser/backend path made zero external dependency attempts. Finish a bounded network-attempt audit before closing #43 or beginning #44/#952. Do not relabel the existing synthetic receipt as a human receipt. See [validation](private-local-validation.md).
 
 Next audit requirements: observe both browser tabs and both backend processes during sign-in, card read, decision delivery, reopen observation and restart; test the observer with a deliberate identifiable denied probe; retain destinations/counts/outcomes without credentials or request bodies; distinguish expected probe attempts from application dependencies; bind any derived machine-readable receipt to exact generator and bounded-input hashes. Missing observer coverage remains unknown, not zero. Keep the lab outside collection scope.
+
+
+## December 1 audit follow-up
+
+See [the bounded network audit](private-local-network-audit.md) for the GitHub avatar defect, repair, repeated zero-external-destination observation, and explicit remaining acceptance gaps. Who-Decides #42 qualifies for closure; Chopin #1/#2 and M2 #43 remain open. No migration is authorized by these results.
