@@ -46,3 +46,8 @@ Private exports are retained under ignored `output/playwright/network-audit-2026
 - Chopin #1: keep open for the full GitHub-path inventory and explicit traversal/symlink/body-identity denial coverage. The avatar defect is repaired, not a waiver of those criteria.
 - Chopin #2: keep open. Restart, post-commit crash/lost acknowledgement, writer exclusion and backup/restore are demonstrated; an injected crash inside COMMIT is not.
 - Who-Decides #43: keep open for the stronger observation coverage and open foundation criteria above. Migration remains gated. Existing six dev-reproduced Chopin connector fixture failures remain baseline failures, not passes.
+
+
+## December 3 closeout
+
+[Local setup acceptance](local-setup-acceptance.md) and its sanitized receipt supersede the remaining-check status above. Native socket/DNS observation, workspace denial checks and a real native COMMIT crash proof are complete for the bounded local profile. Browser infrastructure probes remain explicitly reported as blocked; no universal zero-attempt claim is made. The full paired recovery proof passes on the final implementation heads. Migration remains separate.

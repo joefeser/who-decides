@@ -84,10 +84,10 @@ Discuss any broader product-policy deletion or ambiguous historical ruling with 
 
 ## Stories
 
-- [ ] [chopin #1 — [Local PoC M1] Add local identity, workspace access, and machine authentication](https://github.com/joefeser/chopin/issues/1)
-- [ ] [chopin #2 — [Local PoC M1] Implement durable SQLite storage with recovery contract tests](https://github.com/joefeser/chopin/issues/2)
-- [ ] [who-decides #42 — [Local PoC M1] Protect private evidence and deliver decisions with local Chopin credentials](https://github.com/joefeser/who-decides/issues/42)
-- [ ] [who-decides #43 — [Local PoC M2] Prove offline card decision and restart continuation end to end](https://github.com/joefeser/who-decides/issues/43)
+- [x] [chopin #1 — [Local PoC M1] Add local identity, workspace access, and machine authentication](https://github.com/joefeser/chopin/issues/1)
+- [x] [chopin #2 — [Local PoC M1] Implement durable SQLite storage with recovery contract tests](https://github.com/joefeser/chopin/issues/2)
+- [x] [who-decides #42 — [Local PoC M1] Protect private evidence and deliver decisions with local Chopin credentials](https://github.com/joefeser/who-decides/issues/42)
+- [x] [who-decides #43 — [Local PoC M2] Prove offline card decision and restart continuation end to end](https://github.com/joefeser/who-decides/issues/43)
 - [ ] [who-decides #44 — [Local PoC M3 deferred] Connect findings, decisions, and resumable transformation work](https://github.com/joefeser/who-decides/issues/44)
 - [ ] [tracemap #952 — [Local PoC M3 deferred] Qualify a public Web Forms fixture and retained evidence handoff](https://github.com/joefeser/tracemap/issues/952)
 - [ ] [tracemap #953 — [Local PoC M0] Reconcile historical specs and current modernization evidence status](https://github.com/joefeser/tracemap/issues/953)
@@ -114,3 +114,8 @@ Next audit requirements: observe both browser tabs and both backend processes du
 ## December 1 audit follow-up
 
 See [the bounded network audit](private-local-network-audit.md) for the GitHub avatar defect, repair, repeated zero-external-destination observation, and explicit remaining acceptance gaps. Who-Decides #42 qualifies for closure; Chopin #1/#2 and M2 #43 remain open. No migration is authorized by these results.
+
+
+## December 3 closeout
+
+[Local setup acceptance](local-setup-acceptance.md) and its sanitized receipt supersede the remaining-check status above. Native socket/DNS observation, workspace denial checks and a real native COMMIT crash proof are complete for the bounded local profile. Browser infrastructure probes remain explicitly reported as blocked; no universal zero-attempt claim is made. The full paired recovery proof passes on the final implementation heads. Migration remains separate.
