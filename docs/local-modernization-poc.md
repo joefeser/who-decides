@@ -94,7 +94,7 @@ Discuss any broader product-policy deletion or ambiguous historical ruling with 
 
 ## Branch baseline
 
-Planning branch `codex/local-modernization-poc` starts from `origin/dev` at `81391a51d499e22fa10bea2a0a224ee8f468fd55`. Implementation is present on the PoC branch; M2 network-attempt qualification remains pending. The linked tracker holds the shareable plan while this document is under development.
+Planning branch `codex/local-modernization-poc` starts from `origin/dev` at `81391a51d499e22fa10bea2a0a224ee8f468fd55`. Implementation and bounded M1/M2 qualification are complete on the PoC branch; see [acceptance and limits](local-setup-acceptance.md). The linked tracker holds the shareable plan while this document is under development.
 
 
 ## Implementation checkpoint — November 24, 2026
