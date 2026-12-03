@@ -21,7 +21,7 @@ write('chopin-passcode.txt', secrets.human + '\n')
 write('operator-passcode.txt', secrets.operator + '\n')
 write('bridge-token.txt', secrets.machine + '\n')
 const c = 'http://127.0.0.1:18798', w = 'http://127.0.0.1:13100'
-const common = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' }
+const common = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', ...(process.env.POC_NATIVE_AUDIT_FILE ? { POC_NATIVE_AUDIT_FILE: process.env.POC_NATIVE_AUDIT_FILE, DYLD_INSERT_LIBRARIES: process.env.DYLD_INSERT_LIBRARIES } : {}) }
 const policy = '(version 1)(allow default)(deny network*)(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))(allow network-bind (local ip "localhost:*"))'
 if (process.platform !== 'darwin') throw Error('This supervisor currently uses the tested macOS sandbox. Port the OS egress control before running on another platform.')
 const audit = process.env.POC_NETWORK_AUDIT_DIR ? path.resolve(process.env.POC_NETWORK_AUDIT_DIR) : undefined
@@ -29,7 +29,7 @@ const observer = path.resolve('scripts/network-audit/preload.cjs')
 const auditEnv = audit ? { POC_NETWORK_AUDIT_DIR: audit } : {}
 const children = []
 function start(command, cwd, env) {
-  const child = spawn('/usr/bin/sandbox-exec', ['-p', policy, ...command], { cwd, env: { ...common, ...auditEnv, ...env }, stdio: 'inherit' })
+  const child = spawn('/usr/bin/sandbox-exec', ['-p', policy, ...(process.env.POC_NATIVE_AUDIT_FILE ? ['/usr/bin/env', `DYLD_INSERT_LIBRARIES=${process.env.DYLD_INSERT_LIBRARIES}`, `POC_NATIVE_AUDIT_FILE=${process.env.POC_NATIVE_AUDIT_FILE}`] : []), ...command], { cwd, env: { ...common, ...auditEnv, ...env }, stdio: 'inherit' })
   children.push(child)
   child.once('error', () => { process.exitCode = 1; stop() })
   child.once('exit', code => { if (code) process.exitCode = code; stop() })

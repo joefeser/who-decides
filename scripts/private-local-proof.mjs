@@ -73,7 +73,7 @@ const credentials = Object.fromEntries(['key', 'human', 'machine', 'intake', 'op
 write(path.join(dir, 'secrets.json'), credentials)
 const c = 'http://127.0.0.1:18798', w = 'http://127.0.0.1:13100', p = 'http://127.0.0.1:18799'
 const children = new Set()
-const baseEnv = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' }
+const baseEnv = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', ...(process.env.POC_NATIVE_AUDIT_FILE ? { POC_NATIVE_AUDIT_FILE: process.env.POC_NATIVE_AUDIT_FILE, DYLD_INSERT_LIBRARIES: process.env.DYLD_INSERT_LIBRARIES } : {}) }
 let sequence = 0
 function launch(exe, args, cwd, env, label) {
   const fd = openSync(path.join(dir, `${++sequence}-${label}.log`), 'w', 0o600)
