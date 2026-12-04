@@ -1,6 +1,6 @@
 # Customer-local modernization PoC
 
-Status: local foundations implemented; human answer/reopen/re-answer accepted November 30, 2026. M2 remains open for a complete browser/backend network-attempt audit. Migration remains deferred.
+Status: local setup accepted and M1/M2 stories closed. The portable migration pilot is in progress; automated end-to-end proof passed and human migration acceptance is pending. See [migration pilot](migration-pilot.md).
 
 ## Objective
 
@@ -56,7 +56,7 @@ Record actual human acceptance separately from automated fixture checks. The gat
 
 ### M3 — migration flow after M2
 
-Select one public DNN Web Forms module and one read/edit/save operation. Qualify its pinned source, binaries, build, runtime, and license before treating it as the acceptance fixture. Use the existing TraceMap DNN corpus for known partial-analysis cases where useful.
+The December 3 owner decision selects a portable public fixture for the first local proof. Use the migration notebook for one read/edit/save operation; keep public DNN Web Forms qualification as a separate follow-up. For that follow-up, select one public DNN Web Forms module. Qualify its pinned source, binaries, build, runtime, and license before treating it as the acceptance fixture. Use the existing TraceMap DNN corpus for known partial-analysis cases where useful.
 
 Import a retained scan, project one finding into a card, attach a human review decision, execute one bounded transformation, and capture frontend/backend verification. Restart with a fresh worker and recover pending work. A changed input must flag affected evidence and decisions for reconsideration.
 
@@ -88,7 +88,8 @@ Discuss any broader product-policy deletion or ambiguous historical ruling with 
 - [x] [chopin #2 — [Local PoC M1] Implement durable SQLite storage with recovery contract tests](https://github.com/joefeser/chopin/issues/2)
 - [x] [who-decides #42 — [Local PoC M1] Protect private evidence and deliver decisions with local Chopin credentials](https://github.com/joefeser/who-decides/issues/42)
 - [x] [who-decides #43 — [Local PoC M2] Prove offline card decision and restart continuation end to end](https://github.com/joefeser/who-decides/issues/43)
-- [ ] [who-decides #44 — [Local PoC M3 deferred] Connect findings, decisions, and resumable transformation work](https://github.com/joefeser/who-decides/issues/44)
+- [ ] [who-decides #44 — [Local PoC M3] Connect findings, decisions, and resumable transformation work](https://github.com/joefeser/who-decides/issues/44)
+- [ ] [tracemap #959 — Portable migration notebook pilot](https://github.com/joefeser/tracemap/issues/959)
 - [ ] [tracemap #952 — [Local PoC M3 deferred] Qualify a public Web Forms fixture and retained evidence handoff](https://github.com/joefeser/tracemap/issues/952)
 - [ ] [tracemap #953 — [Local PoC M0] Reconcile historical specs and current modernization evidence status](https://github.com/joefeser/tracemap/issues/953)
 

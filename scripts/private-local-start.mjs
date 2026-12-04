@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 const chopin = path.resolve(process.argv[2] ?? '')
-if (!process.argv[2] || !process.env.LOCAL_PROOF_BUN) throw Error('Usage: LOCAL_PROOF_BUN=/path/to/bun node scripts/private-local-start.mjs /path/to/chopin [data-directory]')
+if (!process.argv[2] || !process.env.LOCAL_PROOF_BUN) throw Error('Usage: LOCAL_PROOF_BUN=/path/to/bun node scripts/private-local-start.mjs /path/to/chopin [data-directory] [fixture-workspace]')
+const workspace = path.resolve(process.argv[4] ?? chopin)
 const dir = path.resolve(process.argv[3] ?? '.tmp/private-local')
 mkdirSync(dir, { recursive: true, mode: 0o700 })
 const write = (name, value) => writeFileSync(path.join(dir, name), value, { mode: 0o600 })
@@ -13,7 +14,7 @@ const secretPath = path.join(dir, 'secrets.json')
 const secrets = existsSync(secretPath) ? JSON.parse(readFileSync(secretPath, 'utf8')) : Object.fromEntries(['key', 'human', 'machine', 'intake', 'operator'].map(k => [k, randomBytes(32).toString('hex')]))
 if (!existsSync(secretPath)) write('secrets.json', JSON.stringify(secrets, null, 2) + '\n')
 const hash = s => createHash('sha256').update(s).digest('hex')
-if (!existsSync(path.join(dir, 'directory.json'))) write('directory.json', JSON.stringify({ workspaces: [{ name: 'local/proof', path: chopin, branch: 'dev' }], principals: [
+if (!existsSync(path.join(dir, 'directory.json'))) write('directory.json', JSON.stringify({ workspaces: [{ name: 'local/proof', path: workspace, branch: process.argv[4] ? 'fixture' : 'dev' }], principals: [
   { id: 'operator', kind: 'human', secretHash: hash(secrets.human), workspaces: { 'local/proof': 'write' } },
   { id: 'bridge', kind: 'machine', secretHash: hash(secrets.machine), workspaces: { 'local/proof': 'write' } },
 ] }, null, 2) + '\n')
