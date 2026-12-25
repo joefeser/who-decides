@@ -20,7 +20,7 @@ test('native attempt states keep waiting, report acceptance, admission, and refu
     decisionRecords: 0, acceptedClaims: 0, admittedStarts: 0, observedResults: 0,
   })
   assert.deepEqual(exchange.absentReadback.nativeEvidence.result, {
-    ok: false, stop: 'MISSING_AUTHORITY', detail: 'missing successor approval',
+    ok: false, stop: 'MISSING_AUTHORITY', detail: 'missing decision',
   })
   assert.equal((exchange.absentStop.decisionBasis as { kind: string }).kind, 'absent')
   assert.equal(exchange.absentStop.successorWorkBegan, false)

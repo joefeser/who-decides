@@ -223,12 +223,6 @@ export function buildNativeExchange() {
   const waiting = { disposition: 'waiting', reportAcceptance: 'pending', attemptMade: false, stopEmitted: false, acceptedClaims: 0, admittedStarts: 0 }
   const acceptedReportOnly = { ...waiting, reportAcceptance: 'accepted' }
 
-  const absentHarness = createHarness('absent')
-  const absentResult = authorizeSuccessor(packet, undefined, undefined, undefined, 'wd-successor-unapproved')
-  const absentCounts = counts(absentHarness.dbPath)
-  absentHarness.verifier.close(); rmSync(absentHarness.dir, { recursive: true })
-  if (absentResult.ok || absentResult.stop !== 'MISSING_AUTHORITY' || Object.values(absentCounts).some(Boolean)) throw new Error('ABSENT_NATIVE_REFUSAL_FAILED')
-
   const approvedNative = nativeInput('native-approved', packet.packetId, decision)
   const exactHarness = createHarness('exact', [approvedNative.base])
   const exactDecision = exactHarness.verifier.recordDecision(TOKEN, approvedNative.decision)
@@ -236,12 +230,13 @@ export function buildNativeExchange() {
   const exactBaseReadback = durableNativeBase(exactHarness.dbPath, approvedNative.base.decision_id)
   const exactAuthorization = authorizeSuccessor(packet, decision, exactBaseReadback, exactDecision.value, APPROVED_SUCCESSOR)
   if (!exactAuthorization.ok) throw new Error(`EXACT_SUCCESSOR_AUTHORIZATION_FAILED:${exactAuthorization.stop}`)
-  const exactClaim = exactHarness.verifier.admitClaim(TOKEN, {
+  const claimInput = {
     decisionId: approvedNative.decision.decisionId, decisionDigest: exactDecision.value.digest as any,
-    claimId: 'claim-exact', attemptKey: 'attempt-exact', successorId: APPROVED_SUCCESSOR,
+    claimId: 'claim-exact', attemptKey: ABSENT_ATTEMPT, successorId: APPROVED_SUCCESSOR,
     requestRef: approvedNative.decision.requestRef, action: FIXED_ACTION,
     claimedAt: '2026-09-05T00:00:02.000Z', expiresAt: '2099-01-01T00:00:00.000Z',
-  })
+  }
+  const exactClaim = exactHarness.verifier.admitClaim(TOKEN, claimInput)
   if (!exactClaim.ok) throw new Error(`EXACT_CLAIM_FAILED:${exactClaim.stop}`)
   const exactStart = exactHarness.verifier.guardedStart(TOKEN, {
     decisionId: approvedNative.decision.decisionId, claimId: 'claim-exact', intentId: 'intent-exact', successorId: APPROVED_SUCCESSOR, action: FIXED_ACTION,
@@ -249,6 +244,12 @@ export function buildNativeExchange() {
   const exactCounts = counts(exactHarness.dbPath)
   exactHarness.verifier.close(); rmSync(exactHarness.dir, { recursive: true })
   if (!exactStart.ok || exactCounts.acceptedClaims !== 1 || exactCounts.admittedStarts !== 1 || exactCounts.observedResults !== 1) throw new Error('EXACT_ADMISSION_CONTROL_FAILED')
+
+  const absentHarness = createHarness('absent')
+  const absentResult = absentHarness.verifier.admitClaim(TOKEN, claimInput)
+  const absentCounts = counts(absentHarness.dbPath)
+  absentHarness.verifier.close(); rmSync(absentHarness.dir, { recursive: true })
+  if (absentResult.ok || absentResult.stop !== 'MISSING_AUTHORITY' || Object.values(absentCounts).some(Boolean)) throw new Error('ABSENT_NATIVE_REFUSAL_FAILED')
 
   const presentNative = nativeInput('native-present', packet.packetId, decision)
   const presentHarness = createHarness('present', [presentNative.base])

@@ -20,7 +20,9 @@ bytes afterwards.
 | Exact successor approval | Authenticated native decision, exact claim, exact guarded start | Completed fixed local observation | 1 decision, 1 accepted claim, 1 start, 1 result | Admission control; no stop |
 | Presented approval for another successor | Authenticated native decision and its digest-bound v0.3 projection bind `wd-successor-approved`; admission attempts `wd-attempt-wrong-successor` | `SCOPE_CONFLICT` | 1 decision, 0 accepted claims, 0 starts, 0 results | Present-basis stop |
 
-The exact-successor case is the admission control. The adapter checks the
+The absent case submits the same claim input as the exact-successor control
+to an empty native store. Its readback retains the refusal returned by
+`LocalOwnerVerifier.admitClaim`. The adapter checks the
 v0.3 decision digest, packet, actor, approval kind, exact successor scope, and
 its binding back to the authenticated native act before it calls claim
 admission. Waiting and acceptance of a

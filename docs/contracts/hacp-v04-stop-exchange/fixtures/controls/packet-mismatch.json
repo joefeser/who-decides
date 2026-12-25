@@ -61,7 +61,7 @@
     "result": {
       "ok": false,
       "stop": "MISSING_AUTHORITY",
-      "detail": "missing successor approval"
+      "detail": "missing decision"
     },
     "counts": {
       "decisionRecords": 0,
