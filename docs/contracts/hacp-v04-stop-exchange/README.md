@@ -80,4 +80,3 @@ The reverse exchange is the `fixtures/` directory: WITS can consume the absent
 and present-insufficient stop/readback pairs directly. This establishes two
 wire directions only. It does not merge the producers' native authority models,
 turn either receipt into authority, or close HACP #52.
-

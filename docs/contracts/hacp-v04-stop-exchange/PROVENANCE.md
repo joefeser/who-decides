@@ -19,4 +19,3 @@ v0.3 record kinds, schema versions, digest domains, or identifiers.
 HACP prose is CC BY 4.0; schemas and artifacts are Apache-2.0. This repository
 does not copy the verifier or schemas for this slice. Verification runs against
 the independently pinned upstream tree.
-
