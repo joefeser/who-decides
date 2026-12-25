@@ -1,0 +1,29 @@
+{
+  "witsCommit": "cbea2b4029e996d7d8c48c83317f59602474440b",
+  "witsBase": "d3f114204dee36972af847f01fb308ef0ef863a6",
+  "hacpCommit": "fceeb6c67503d0a16f77ccb65bb24db8eaefb9f5",
+  "hacpInputs": {
+    "schemas/v0.4-candidate/README.md": "5b78b787a4047c59b38f23ddd2a222495d7737d33804542331cb3ce6a5873af1",
+    "schemas/v0.4-candidate/stop-response.schema.json": "e80ed006903909f5786b8476d397eaba59a9de777cdde93995d6b6bc027db7f4",
+    "scripts/validate-v04-stop.mjs": "d85a249f8b061c91af7f893aa424cc5868fb7039380f7e84fafb334c8fa2ea1d"
+  },
+  "verificationFileSha256": "1ead64ef53b947e19dfef37a6566c6e836cee8b23c49e66703438c7a177d0fa4",
+  "stopDigestValues": {
+    "absent": "e1dbee92398ee126cbbf4e4784a48a43086bd2f9cd8a59c170612eec36b52561",
+    "present": "53cbaf9510d6ecc88f910efd91d9a1013b3d2b4c879f63d987d26deeb203604e"
+  },
+  "qualification": {
+    "witsIntegrationPassed": 11,
+    "witsV03PackageUnitPassed": 7,
+    "hacpVerifierUnitPassed": 11,
+    "hacpExactNativeWireCasesPassed": 7,
+    "typecheck": "passed_8_gib",
+    "prismaMigrationsApplied": 90,
+    "postgresFixtureRemoved": true
+  },
+  "claims": {
+    "syntheticLocal": true,
+    "externalEffectsExercised": false,
+    "published": false
+  }
+}

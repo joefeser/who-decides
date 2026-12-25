@@ -1,0 +1,9 @@
+{
+  "outcome": {
+    "outcome": "rejected",
+    "mayBeginWork": false,
+    "reason": "MISSING_AUTHORITY"
+  },
+  "acceptedAdmissions": 0,
+  "recordedStarts": 0
+}
