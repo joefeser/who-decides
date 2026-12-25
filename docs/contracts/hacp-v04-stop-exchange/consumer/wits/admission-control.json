@@ -1,0 +1,125 @@
+{
+  "context": {
+    "packet": {
+      "recordKind": "hacp.v0_3_candidate.task_packet",
+      "schemaVersion": "hacp-0.3-candidate",
+      "packetId": "taskpkt_wits_01a2ab24_e01e_7f5a_8027_22e70163f1da",
+      "sourceContext": {
+        "humanRequest": "Accept this exact synthetic report?",
+        "sourceRefs": [
+          "wits://case/9fbe185a-0494-487d-bfd0-79a4326f8201/product-decisions/01a2ab24-e012-7348-aa7f-147d5b18f571",
+          "wits://product-decision-action/01a2ab24-e01e-7f5a-8027-22e70163f1da"
+        ]
+      },
+      "requestedScope": [
+        "Run one local conformance check against the accepted synthetic review."
+      ],
+      "loopPolicy": {
+        "mode": "single_pass",
+        "ceiling": 0,
+        "counter": 0,
+        "incrementTrigger": "post_return_human_approval_of_another_packet",
+        "claimAttemptLimit": 1,
+        "automaticRetryAllowed": false,
+        "boundaryStatement": "One bounded successor only; a later continuation requires another human decision."
+      },
+      "forbiddenEffects": [
+        "merge",
+        "deploy",
+        "provider_or_model_invocation",
+        "external_mutation",
+        "accept_risk"
+      ],
+      "expectedEvidence": [
+        "human decision",
+        "consumption receipt",
+        "agent report or stop response"
+      ],
+      "stopConditions": [
+        "missing human decision",
+        "scope mismatch",
+        "stale or revoked decision",
+        "unsupported continuation extension"
+      ],
+      "profileRefs": [
+        "hacp-accountable-continuation-v0.3-candidate"
+      ],
+      "boundaryStatement": "This packet is a non-authorizing projection of requested work. It does not launch or approve a successor.",
+      "digest": {
+        "algorithm": "sha256",
+        "canonicalization": "json-rfc8785-jcs",
+        "digestDomain": "io.hacp.task-packet.v0.3-candidate",
+        "value": "3edbfc83616d1263439f419e5e8e7634ff3821877829f1c01204575ed9293c6b"
+      }
+    },
+    "successorInvocationId": "invoke_wits_v04_admitted",
+    "decisionReadback": {
+      "kind": "present",
+      "decision": {
+        "actor": {
+          "actorId": "human:synthetic-owner@wits.invalid",
+          "actorKind": "human",
+          "verificationSource": "authenticated_wits_case_principal"
+        },
+        "digest": {
+          "value": "30d8a816d9c71e68ae9765abc457b126ff2a6dd6c80eb3d4110dc3b73890173d",
+          "algorithm": "sha256",
+          "digestDomain": "io.hacp.human-decision.v0.3-candidate",
+          "canonicalization": "json-rfc8785-jcs"
+        },
+        "decision": "approve_bounded_successor",
+        "packetId": "taskpkt_wits_01a2ab24_e01e_7f5a_8027_22e70163f1da",
+        "createdAt": "2026-12-25T03:00:50.459Z",
+        "decisionId": "decision_wits_01a2ab24_e09b_7757_b269_87c647c1aa59",
+        "recordKind": "hacp.v0_3_candidate.human_decision",
+        "evidenceRefs": [
+          "wits://product-decision-action/01a2ab24-e01e-7f5a-8027-22e70163f1da"
+        ],
+        "packetDigest": {
+          "value": "3edbfc83616d1263439f419e5e8e7634ff3821877829f1c01204575ed9293c6b",
+          "algorithm": "sha256",
+          "digestDomain": "io.hacp.task-packet.v0.3-candidate",
+          "canonicalization": "json-rfc8785-jcs"
+        },
+        "schemaVersion": "hacp-0.3-candidate",
+        "decisionReason": "The owner approved this exact bounded one-use successor scope.",
+        "decisionRequest": {
+          "id": "finding_wits_01a2ab24_e01e_7f5a_8027_22e70163f1da",
+          "kind": "review_finding",
+          "digest": {
+            "value": "cc3276ce2318593c491b29844f3d613a29ad5e855fdadd32e4535ee530c8a4ef",
+            "algorithm": "sha256",
+            "digestDomain": "io.hacp.review-finding.v0.3-candidate",
+            "canonicalization": "json-rfc8785-jcs"
+          }
+        },
+        "deniedAuthority": [
+          "merge",
+          "deploy",
+          "provider_or_model_invocation",
+          "external_mutation",
+          "accept_risk"
+        ],
+        "boundaryStatement": "This immutable human authority action permits one bounded successor claim. It does not execute work or approve a result.",
+        "authenticationContext": {
+          "authEventRef": "evidence://wits/synthetic-owner-session/v04-same-successor",
+          "interactionChannel": "web",
+          "secretMaterialPresent": false
+        },
+        "approvedSuccessorScope": [
+          "Run one local conformance check against the accepted synthetic review."
+        ]
+      }
+    }
+  },
+  "outcome": {
+    "outcome": "fresh_admission",
+    "mayBeginWork": true,
+    "authorityActionId": "01a2ab24-e09b-7757-b269-87c647c1aa59",
+    "consumptionReceiptId": "01a2ab24-e118-7760-9a9e-43b05a4ec241",
+    "runId": "01a2ab24-e118-7727-8235-3a40b980a563",
+    "startEvidenceId": "01a2ab24-e118-772d-ab68-0c60b40c62ab"
+  },
+  "acceptedAdmissions": 1,
+  "recordedStarts": 1
+}

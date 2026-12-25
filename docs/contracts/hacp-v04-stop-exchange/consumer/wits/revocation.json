@@ -1,0 +1,10 @@
+{
+  "schemaId": "wits.hacp_v03_candidate.authority_revocation.v1",
+  "revocationId": "01a2ab24-e187-72bb-99be-400928273943",
+  "caseId": "c1e173ce-db1d-42af-aa6b-969c627249be",
+  "authorityActionId": "01a2ab24-e182-758e-9276-8a1c6ba0110b",
+  "reason": "Synthetic owner revoked this exact successor approval before it was presented.",
+  "revokedBy": "synthetic-owner@wits.invalid",
+  "revokedAt": "2026-12-25T03:00:50.695Z",
+  "digest": "sha256:74ed166fd3f00019c9deb364c670f92c53f986a509488fbb57d47f7af74a0e9f"
+}

@@ -1,0 +1,11 @@
+{
+  "result": {
+    "ok": true
+  },
+  "counts": {
+    "decisionRecords": 1,
+    "acceptedClaims": 1,
+    "admittedStarts": 1,
+    "observedResults": 1
+  }
+}
