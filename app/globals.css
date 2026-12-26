@@ -1,1 +1,186 @@
 @import "tailwindcss";
+
+/*
+ * Dual-theme semantic token system shared with WITS (what-is-the-spec) and 88mphServer.
+ * Dark default: Option A — Neutral Graphite + Crisp Blue.
+ * Light mode:   Option C — Alabaster + Deep Blue.
+ * WCAG floor:   AA (>= 4.5:1) for muted text & primary CTAs; AAA (>= 7.0:1) for status badges.
+ */
+@layer base {
+  :root,
+  [data-theme="dark"] {
+    color-scheme: dark;
+
+    /* 3-step surface elevation ladder */
+    --surface-canvas: #0B0D10;
+    --surface-panel: #12151B;
+    --surface-elevated: #1A1F28;
+    --surface-hover: #222936;
+    --background: var(--surface-canvas);
+
+    /* Borders */
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+
+    /* Typography */
+    --text-primary: #F3F5F8;
+    --text-body: #C9D1DC;
+    --text-muted: #8B95A5;
+
+    /* Primary accent & links */
+    --accent-primary: #2563EB;
+    --accent-primary-hover: #1D4ED8;
+    --accent-primary-foreground: #FFFFFF;
+    --link-color: #60A5FA;
+
+    /* Semantic status tones (AAA >= 7.0:1) */
+    --tone-success-bg: #0B2E22;
+    --tone-success-text: #6EE7B7;
+    --tone-success-border: #134E3A;
+    --tone-success-rail: #10B981;
+
+    --tone-danger-bg: #36131C;
+    --tone-danger-text: #FDA4AF;
+    --tone-danger-border: #692132;
+    --tone-danger-rail: #F43F5E;
+
+    --tone-warning-bg: #33250B;
+    --tone-warning-text: #FCD34D;
+    --tone-warning-border: #634712;
+    --tone-warning-rail: #F59E0B;
+
+    --tone-info-bg: #0E293D;
+    --tone-info-text: #7DD3FC;
+    --tone-info-border: #1A4B6E;
+    --tone-info-rail: #38BDF8;
+
+    --tone-active-bg: #1B204A;
+    --tone-active-text: #A5B4FC;
+    --tone-active-border: #313A85;
+    --tone-active-rail: #6366F1;
+
+    --tone-authority-bg: #0D2C33;
+    --tone-authority-text: #67E8F9;
+    --tone-authority-border: #164E5B;
+    --tone-authority-rail: #06B6D4;
+
+    --tone-neutral-bg: #202631;
+    --tone-neutral-text: #B8C2D1;
+    --tone-neutral-border: rgba(255, 255, 255, 0.10);
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+
+    /* 3-step surface elevation ladder */
+    --surface-canvas: #F8FAFC;
+    --surface-panel: #FFFFFF;
+    --surface-elevated: #F1F5F9;
+    --surface-hover: #E2E8F0;
+    --background: var(--surface-canvas);
+
+    /* Borders */
+    --border-subtle: #E2E8F0;
+    --border-strong: #CBD5E1;
+
+    /* Typography */
+    --text-primary: #0F172A;
+    --text-body: #334155;
+    --text-muted: #526071;
+
+    /* Primary accent & links */
+    --accent-primary: #1D4ED8;
+    --accent-primary-hover: #1E40AF;
+    --accent-primary-foreground: #FFFFFF;
+    --link-color: #1D4ED8;
+
+    /* Semantic status tones (AAA >= 7.0:1) */
+    --tone-success-bg: #ECFDF5;
+    --tone-success-text: #065F46;
+    --tone-success-border: #A7F3D0;
+    --tone-success-rail: #059669;
+
+    --tone-danger-bg: #FFF1F2;
+    --tone-danger-text: #9F1239;
+    --tone-danger-border: #FECDD3;
+    --tone-danger-rail: #E11D48;
+
+    --tone-warning-bg: #FFFBEB;
+    --tone-warning-text: #78350F;
+    --tone-warning-border: #FDE68A;
+    --tone-warning-rail: #D97706;
+
+    --tone-info-bg: #F0F9FF;
+    --tone-info-text: #075985;
+    --tone-info-border: #BAE6FD;
+    --tone-info-rail: #0284C7;
+
+    --tone-active-bg: #EEF2FF;
+    --tone-active-text: #3730A3;
+    --tone-active-border: #C7D2FE;
+    --tone-active-rail: #4F46E5;
+
+    --tone-authority-bg: #ECFEFF;
+    --tone-authority-text: #164E63;
+    --tone-authority-border: #A5F3FC;
+    --tone-authority-rail: #0891B2;
+
+    --tone-neutral-bg: #F1F5F9;
+    --tone-neutral-text: #334155;
+    --tone-neutral-border: #CBD5E1;
+  }
+
+  html {
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  body {
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+    min-height: 100vh;
+    margin: 0;
+  }
+
+  code, pre, .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+
+  *,
+  ::before,
+  ::after {
+    border-color: var(--border-subtle);
+  }
+}
+
+.wd-panel {
+  background-color: var(--surface-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.wd-elevated {
+  background-color: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.wd-btn-primary {
+  background-color: var(--accent-primary);
+  color: var(--accent-primary-foreground);
+  transition: background-color 150ms ease;
+}
+
+.wd-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-primary-hover);
+}
+
+.wd-btn-secondary {
+  background-color: var(--surface-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.wd-btn-secondary:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+}
