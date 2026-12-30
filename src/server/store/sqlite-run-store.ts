@@ -18,6 +18,8 @@ import path from 'node:path'
 import Database from 'better-sqlite3'
 import type { RunStore, RunRow, NewRun, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
+const WAL_RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4))
+
 export class SqliteRunStore implements RunStore {
   private readonly db: Database.Database
 
@@ -25,7 +27,18 @@ export class SqliteRunStore implements RunStore {
     mkdirSync(dir, { recursive: true })
     this.db = new Database(path.join(dir, dbFilename), { timeout: 5000 })
     this.db.pragma('busy_timeout = 5000')
-    this.db.pragma('journal_mode = WAL')
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        this.db.pragma('journal_mode = WAL')
+        break
+      } catch (err) {
+        if ((err as { code?: string })?.code !== 'SQLITE_BUSY' || attempt === 19) {
+          this.db.close()
+          throw err
+        }
+        Atomics.wait(WAL_RETRY_WAIT, 0, 0, 15 + (attempt % 5) * 10)
+      }
+    }
   }
 
   async initialize(): Promise<void> {

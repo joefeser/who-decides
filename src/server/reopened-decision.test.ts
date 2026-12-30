@@ -91,3 +91,140 @@ test('local reconcile route denies an anonymous caller before reading Chopin', a
     assert.equal(response.status, 401)
   } finally { if (previous === undefined) delete process.env.WD_PROFILE; else process.env.WD_PROFILE = previous }
 })
+
+test('question-targeted bridge requests resolve their unique containing card and preserve settlement checks', () => {
+  const questionTargetedEnv = { ...env, coordination: { ...env.coordination, questionId: 'inner' } }
+  const confirmedWithQuestions = {
+    ...confirmed,
+    result: {
+      ...confirmed.result,
+      decision: { ...confirmed.result.decision, questions: snapshot().decisions[0].questions },
+    },
+  }
+  const resolved = reopenedRequest(questionTargetedEnv, snapshot(), confirmedWithQuestions, 'prior-q')
+  assert.equal(resolved.envelope.coordination.questionId, 'inner')
+  assert.equal(resolved.envelope.coordination.revision, 2)
+  assert.ok(resolved.envelope.contextRefs.includes('who-decides:prior-run:prior-q'))
+
+  // Ambiguous matches fail closed whether colliding across question IDs or card/question IDs.
+  const duplicateQuestion = snapshot()
+  duplicateQuestion.decisions.push({ ...structuredClone(duplicateQuestion.decisions[0]), id: 'card-2' })
+  assert.throws(() => reopenedRequest(questionTargetedEnv, duplicateQuestion, confirmedWithQuestions, 'prior-q'), /CARD_UNAVAILABLE/)
+
+  const cardQuestionCollision = snapshot()
+  cardQuestionCollision.decisions.push({ ...structuredClone(cardQuestionCollision.decisions[0]), id: 'inner', questions: [{ id: 'other', question: 'Other?', multiple: false, options: env.options }] })
+  assert.throws(() => reopenedRequest(questionTargetedEnv, cardQuestionCollision, confirmedWithQuestions, 'prior-q'), /CARD_UNAVAILABLE/)
+
+  // Missing containing card ID cannot pass settlement correlation via undefined === undefined.
+  const missingCardId = snapshot() as { decisions: Array<Record<string, unknown>> }
+  delete missingCardId.decisions[0].id
+  assert.throws(() => reopenedRequest(questionTargetedEnv, missingCardId, {
+    outcome: 'confirmed',
+    result: { ...confirmed.result, decisionId: undefined, decision: { ...confirmed.result.decision, id: undefined } },
+  }, 'prior-q'), /CARD_UNAVAILABLE/)
+
+  // Settlement echoing a different question ID (or empty questions) fails closed.
+  for (const badQuestions of [[], [{ id: 'different-question' }]]) {
+    assert.throws(() => reopenedRequest(questionTargetedEnv, snapshot(), {
+      ...confirmed,
+      result: { ...confirmed.result, decision: { ...confirmed.result.decision, questions: badQuestions } },
+    }, 'prior-q'), /PREVIOUS_SETTLEMENT_MISMATCH/)
+  }
+
+  // Multi-question containing cards remain unsupported.
+  const multiQuestion = snapshot()
+  multiQuestion.decisions[0].questions.push({ id: 'second', question: 'Second?', multiple: false, options: env.options })
+  assert.throws(() => reopenedRequest(questionTargetedEnv, multiQuestion, confirmedWithQuestions, 'prior-q'), /CARD_SHAPE_UNSUPPORTED/)
+})
+
+test('predecessor context references stay bounded across full 32-ref envelopes and repeated reopen cycles', async () => {
+  const maxRefs = Array.from({ length: 32 }, (_, index) => `chopin:ref:${index}`)
+  let rolling = { ...env, coordination: { ...env.coordination, questionId: 'inner' }, contextRefs: maxRefs }
+  const confirmedWithQuestions = {
+    ...confirmed,
+    result: {
+      ...confirmed.result,
+      decision: { ...confirmed.result.decision, questions: snapshot().decisions[0].questions },
+    },
+  }
+  const firstReopen = reopenedRequest(rolling, snapshot(), confirmedWithQuestions, 'run-initial')
+  assert.equal(firstReopen.envelope.contextRefs.length, 32)
+  assert.deepEqual(firstReopen.envelope.contextRefs.slice(0, 31), maxRefs.slice(0, 31))
+  assert.equal(firstReopen.envelope.contextRefs[31], 'who-decides:prior-run:run-initial')
+
+  // Repeated reconsiderations on a 1-reference walkthrough never accumulate predecessor ancestry.
+  let walkthrough: unknown = env
+  for (let cycle = 1; cycle <= 40; cycle += 1) {
+    const reopened = reopenedRequest(walkthrough, snapshot(), confirmed, `run-cycle-${cycle}`)
+    assert.deepEqual(reopened.envelope.contextRefs, ['chopin:doc:doc', `who-decides:prior-run:run-cycle-${cycle}`])
+    walkthrough = reopened.envelope
+  }
+
+  // End-to-end ConsoleEngine verification across multiple question-targeted, 32-ref reopen cycles.
+  const dir = mkdtempSync(path.join(tmpdir(), 'wd-reopen-bounded-'))
+  let currentRevision = 0
+  let currentChoice = 'yes'
+  let currentAt = '2026-11-25T15:25:50.000Z'
+  const liveSnapshot = () => ({
+    decisions: [{
+      id: 'card',
+      status: 'reopened',
+      revision: currentRevision,
+      previous: { choices: [currentChoice], by: 'bridge', at: currentAt },
+      questions: [{ id: 'inner', question: 'Continue?', multiple: false, options: env.options }],
+    }],
+  })
+  let settleTick = 0
+  const engine = new ConsoleEngine('test', {
+    runs: new SqliteRunStore(dir),
+    receipts: new SqliteReceiptStore(path.join(dir, 'consumption.db')),
+    bridgeReader: async () => liveSnapshot(),
+    bridgeDispatcher: async op => {
+      const optionIds = (op.payload as { arguments: { optionIds: string[] } }).arguments.optionIds
+      currentChoice = optionIds[0]!
+      currentAt = `2026-11-25T15:25:5${settleTick}.000Z`
+      settleTick += 1
+      const epochSeconds = Date.parse(currentAt) / 1000
+      return {
+        kind: 'confirmed',
+        result: {
+          status: 'answered',
+          replayed: false,
+          decisionId: 'card',
+          resolver: 'bridge',
+          committedAt: epochSeconds,
+          answers: { inner: currentChoice === 'yes' ? 'Yes' : 'No' },
+          decision: {
+            id: 'card',
+            status: 'answered',
+            questions: [{ id: 'inner', question: 'Continue?', multiple: false, options: env.options }],
+            settled: { by: 'bridge', at: epochSeconds, optionIds, answers: { inner: currentChoice === 'yes' ? 'Yes' : 'No' } },
+          },
+        },
+      }
+    },
+  })
+  try {
+    const start = await engine.startBridgeRun(rolling, principal)
+    assert.ok(start.ok)
+    let activeRunId = start.runId
+    for (const [index, choice] of (['yes', 'no', 'yes'] as const).entries()) {
+      assert.deepEqual(await engine.submitDecision(choice, `choice-${index}`, `idem-${index}`, channel), { ok: true })
+      currentRevision += 2
+      const reopened = await engine.observeReopenedDecision(activeRunId)
+      assert.ok(reopened.ok)
+      const state = await engine.getState()
+      assert.equal(state.runId, reopened.runId)
+      assert.equal(state.decisionRequest?.contextRefs?.length, 32)
+      assert.deepEqual(
+        state.decisionRequest?.contextRefs?.filter(ref => ref.startsWith('who-decides:prior-run:')),
+        [`who-decides:prior-run:${activeRunId}`],
+      )
+      activeRunId = reopened.runId
+    }
+    assert.deepEqual(await engine.submitDecision('no', 'final-choice', 'idem-final', channel), { ok: true })
+  } finally {
+    await engine.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
