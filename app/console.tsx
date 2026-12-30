@@ -43,6 +43,7 @@ type ConsoleState = {
   agentDispatchError: string | null
   executionMode: string
   agent: { ok: boolean, error?: string, result?: { result?: { status?: string } } } | null
+  privateLocal?: boolean
   authenticated: boolean
 }
 
@@ -115,7 +116,7 @@ function StatusPill({ tone, children, mono = false }: { tone: Tone, children: Re
   )
 }
 
-function OperatorSignIn({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
+function OperatorSignIn({ onSignedIn, privateLocal = false }: { onSignedIn: () => Promise<void>, privateLocal?: boolean }) {
   const [passcode, setPasscode] = useState('')
   const [signingIn, setSigningIn] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -157,7 +158,9 @@ function OperatorSignIn({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
         <div>
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">Operator sign-in</h3>
           <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-            Visitors watch in read-only mode. The operator passcode unlocks running the demo and deciding.
+            {privateLocal
+              ? 'Sign in with the operator passcode to access this console and record decisions.'
+              : 'Visitors watch in read-only mode. The operator passcode unlocks running the demo and deciding.'}
           </p>
         </div>
         <StatusPill tone="authority">operator only</StatusPill>
@@ -227,8 +230,9 @@ const SCHEMA_LINKS: Record<string, string> = Object.fromEntries([
   'task-packet', 'review-finding', 'stop-response', 'human-decision', 'agent-report',
 ].map(kind => [kind, `https://github.com/joefeser/who-decides/blob/main/schemas/hacp/v0.1-draft/${kind}.schema.json`]))
 
-export default function Console() {
+export default function Console({ initialPrivateLocal = false }: { initialPrivateLocal?: boolean } = {}) {
   const [state, setState] = useState<ConsoleState | null>(null)
+  const [signInRequired, setSignInRequired] = useState(false)
   const [choice, setChoice] = useState<string>('')
   const [rationale, setRationale] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -247,11 +251,15 @@ export default function Console() {
   const refresh = useCallback(async () => {
     const response = await fetch('/api/state', { cache: 'no-store' })
     if (response.status === 401) {
-      // Defensive: /api/state is public; treat an unexpected 401 as watch mode.
+      // Private deployments require sign-in before returning any run evidence.
       setState(null)
+      setSignInRequired(true)
       return
     }
-    if (response.ok) setState(await response.json())
+    if (response.ok) {
+      setSignInRequired(false)
+      setState(await response.json())
+    }
   }, [])
 
   useEffect(() => { void refresh() }, [refresh])
@@ -277,6 +285,7 @@ export default function Console() {
   // state — they cannot trigger state changes themselves, and must still
   // see an operator's run start and advance.
   useEffect(() => {
+    if (signInRequired) return
     if (readOnly) {
       const timer = setInterval(() => { void refresh() }, 2000)
       return () => clearInterval(timer)
@@ -285,7 +294,7 @@ export default function Console() {
     if (!active) return
     const timer = setInterval(() => { void refresh() }, 800)
     return () => clearInterval(timer)
-  }, [readOnly, state?.state, refresh])
+  }, [readOnly, state?.state, refresh, signInRequired])
 
   useEffect(() => {
     if (state?.state === 'decision_required' && state?.authenticated) choiceRef.current?.focus()
@@ -346,6 +355,30 @@ export default function Console() {
       await refresh()
     } catch {
       setError('NETWORK_ERROR: probe not recorded — check the server and retry')
+    } finally {
+      setReplaying(false)
+    }
+  }
+
+  async function checkReopenedCard() {
+    if (!state || replaying) return
+    setReplaying(true)
+    setError('')
+    try {
+      const response = await fetch('/api/bridge/reconcile', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ runId: state.runId }),
+      })
+      const body = await response.json()
+      if (!response.ok) setError(body.error ?? 'REOPEN_OBSERVATION_FAILED')
+      else {
+        setChoice('')
+        setRationale('')
+        await refresh()
+      }
+    } catch {
+      setError('CHOPIN_SNAPSHOT_UNAVAILABLE')
     } finally {
       setReplaying(false)
     }
@@ -434,6 +467,7 @@ export default function Console() {
 
   const stateRail = state ? STATE_RAIL_COLOR[state.state] : undefined
   const mode = state ? modeBadge(state) : null
+  const isPrivateLocal = Boolean(state?.privateLocal ?? initialPrivateLocal)
 
   return (
     <div className="min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)]">
@@ -459,14 +493,16 @@ export default function Console() {
               >
                 Live JSON
               </a>
-              <a
-                href="https://github.com/joefeser/who-decides"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rounded-md px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
-              >
-                GitHub
-              </a>
+              {!isPrivateLocal && (
+                <a
+                  href="https://github.com/joefeser/who-decides"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-md px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                >
+                  GitHub
+                </a>
+              )}
             </nav>
           </div>
 
@@ -498,7 +534,9 @@ export default function Console() {
               Decision Console
             </h1>
             <p className="mt-1 text-sm text-[var(--text-muted)]">
-              A Strands agent that works in the background and surfaces only when there is a real human decision.
+              {isPrivateLocal
+                ? 'Local evidence and human decisions, retained across restarts.'
+                : 'A Strands agent that works in the background and surfaces only when there is a real human decision.'}
             </p>
           </div>
           {state && mode && (
@@ -507,6 +545,7 @@ export default function Console() {
         </div>
 
         {/* Context disclosure */}
+        {!isPrivateLocal && (
         <details className="wd-panel group rounded-lg text-sm">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 font-medium text-[var(--text-primary)] select-none hover:bg-[var(--surface-elevated)]/60">
             <span className="flex items-center gap-2">
@@ -538,11 +577,16 @@ export default function Console() {
             </p>
           </div>
         </details>
+        )}
 
         {!state ? (
-          <section className="wd-panel rounded-xl px-6 py-8" aria-live="polite">
-            <p className="text-sm text-[var(--text-muted)]">Loading console…</p>
-          </section>
+          signInRequired ? (
+            <OperatorSignIn onSignedIn={refresh} privateLocal={isPrivateLocal} />
+          ) : (
+            <section className="wd-panel rounded-xl px-6 py-8" aria-live="polite">
+              <p className="text-sm text-[var(--text-muted)]">Loading console…</p>
+            </section>
+          )
         ) : (
           <>
             {/* Primary state card — neutral 3-step elevation with crisp semantic left rail */}
@@ -775,7 +819,11 @@ export default function Console() {
                     >
                       <span className="animate-pulse">
                         {state.runKind === 'bridge'
-                          ? 'Decision recorded — outbound dispatch is held for the outbox. Nothing completes on wall-clock.'
+                          ? (state.privateLocal
+                              ? (state.outbox.length > 0 && state.outbox.every(op => op.status === 'confirmed')
+                                  ? 'Your answer is recorded in Chopin. This does not authorize implementation execution.'
+                                  : 'Decision recorded — delivery awaits confirmation.')
+                              : 'Decision recorded — outbound dispatch is held for the outbox. Nothing completes on wall-clock.')
                           : 'Starting new invocation… claiming the decision exactly once…'}
                       </span>
                     </div>
@@ -811,7 +859,30 @@ export default function Console() {
                       </ul>
                     )}
 
-                    {state.runKind === 'bridge' && state.outbox.length > 0
+                    {state.privateLocal && state.runKind === 'bridge' && state.outbox.length > 0
+                      && state.outbox.every(op => op.status === 'confirmed')
+                      && !readOnly && (
+                      <div className="wd-elevated space-y-3 rounded-lg p-4">
+                        <div>
+                          <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                            Answer delivered to Chopin
+                          </h3>
+                          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                            To reconsider, reopen the card in Chopin&rsquo;s Decisions tab. Your previous answer remains in history.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={checkReopenedCard}
+                          disabled={replaying}
+                          className="wd-btn-secondary rounded-lg px-4 py-2 text-xs font-medium disabled:opacity-40"
+                        >
+                          {replaying ? 'Checking…' : 'Check reopened card'}
+                        </button>
+                      </div>
+                    )}
+
+                    {!state.privateLocal && state.runKind === 'bridge' && state.outbox.length > 0
                       && state.outbox.every(op => op.status === 'confirmed')
                       && (state.replayProbe || !readOnly) && (
                       <div className="wd-elevated space-y-3 rounded-lg p-4">
@@ -1088,7 +1159,11 @@ export default function Console() {
                 {state.startedAt && (
                   <li className="flex flex-wrap gap-x-2 text-[var(--text-body)]">
                     <span className="shrink-0 text-[var(--text-muted)]">{clockOf(state.startedAt)}</span>
-                    <span>· invocation A started ({invocationAId(state)})</span>
+                    <span>
+                      · {state.runKind === 'bridge'
+                          ? 'decision request received'
+                          : `invocation A started (${invocationAId(state)})`}
+                    </span>
                   </li>
                 )}
                 {state.decision && (
@@ -1124,15 +1199,17 @@ export default function Console() {
             {/* The sign-in card belongs to the page, not to any run state —
                 rendering it inside the state card made it read as part of the
                 completed-run panel (live-demo QA). */}
-            {readOnly && <OperatorSignIn onSignedIn={refresh} />}
+            {readOnly && <OperatorSignIn onSignedIn={refresh} privateLocal={isPrivateLocal} />}
           </>
         )}
 
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4 text-xs text-[var(--text-muted)]">
           <span>
-            {state?.runKind === 'bridge'
-              ? 'Bridge records validate against who-decides bridge schemas · outbox-gated dispatch'
-              : 'Artifacts validate against HACP v0.1-draft JSON Schemas · dry-run effects only · no external mutation'}
+            {isPrivateLocal
+              ? 'Private local console · decisions and delivery receipts are recorded separately'
+              : state?.runKind === 'bridge'
+                ? 'Bridge records validate against who-decides bridge schemas · outbox-gated dispatch'
+                : 'Artifacts validate against HACP v0.1-draft JSON Schemas · dry-run effects only · no external mutation'}
           </span>
           <span className="font-mono">who-decides</span>
         </footer>
