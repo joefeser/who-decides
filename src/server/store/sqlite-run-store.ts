@@ -18,13 +18,27 @@ import path from 'node:path'
 import Database from 'better-sqlite3'
 import type { RunStore, RunRow, NewRun, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
+const WAL_RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4))
+
 export class SqliteRunStore implements RunStore {
   private readonly db: Database.Database
 
   constructor(dir: string, dbFilename = 'state.db') {
     mkdirSync(dir, { recursive: true })
-    this.db = new Database(path.join(dir, dbFilename))
-    this.db.pragma('journal_mode = WAL')
+    this.db = new Database(path.join(dir, dbFilename), { timeout: 5000 })
+    this.db.pragma('busy_timeout = 5000')
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        this.db.pragma('journal_mode = WAL')
+        break
+      } catch (err) {
+        if ((err as { code?: string })?.code !== 'SQLITE_BUSY' || attempt === 19) {
+          this.db.close()
+          throw err
+        }
+        Atomics.wait(WAL_RETRY_WAIT, 0, 0, 15 + (attempt % 5) * 10)
+      }
+    }
   }
 
   async initialize(): Promise<void> {
@@ -79,6 +93,23 @@ export class SqliteRunStore implements RunStore {
     try { this.db.exec("ALTER TABLE outbox_ops ADD COLUMN claimed_at TEXT") } catch { /* column exists */ }
     try { this.db.exec("ALTER TABLE artifacts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'") } catch { /* column exists */ }
     try { this.db.exec('ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0') } catch { /* column exists */ }
+  }
+
+  async supersedeBridgeRun(tenantId: string, priorId: string, candidate: NewRun, artifacts: StoredArtifact[]): Promise<string> {
+    return this.db.transaction(() => {
+      const existing = this.db.prepare('SELECT id FROM runs WHERE id = ? AND tenant_id = ?').get(candidate.id, tenantId) as { id: string } | undefined
+      if (existing) return existing.id
+      const current = this.db.prepare('SELECT id, run_kind FROM runs WHERE archived = 0 AND tenant_id = ? ORDER BY started_at DESC LIMIT 1').get(tenantId) as { id: string, run_kind: string } | undefined
+      if (current?.id !== priorId || current.run_kind !== 'bridge') throw new Error('RUN_CHANGED')
+      const ops = this.db.prepare('SELECT status FROM outbox_ops WHERE run_id = ?').all(priorId) as { status: string }[]
+      if (ops.length !== 1 || ops[0].status !== 'confirmed') throw new Error('PRIOR_DELIVERY_UNCONFIRMED')
+      if (candidate.tenantId !== tenantId || artifacts.some(a => a.tenantId !== tenantId || a.runId !== candidate.id)) throw new Error('CYCLE_SCOPE_MISMATCH')
+      this.db.prepare('UPDATE runs SET archived = 1 WHERE id = ? AND tenant_id = ?').run(priorId, tenantId)
+      this.db.prepare("INSERT INTO runs (id,state,tenant_id,invocation_a,started_at,phase_changed_at,milestones_json,run_kind) VALUES (?,'decision_required',?,NULL,?,?,?,'bridge')")
+        .run(candidate.id, tenantId, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson)
+      for (const a of artifacts) this.db.prepare('INSERT INTO artifacts (run_id,tenant_id,name,kind,valid,json) VALUES (?,?,?,?,?,?)').run(a.runId,a.tenantId,a.name,a.kind,a.valid ? 1 : 0,a.json)
+      return candidate.id
+    }).immediate()
   }
 
   async ensureActiveRun(tenantId: string, candidate: NewRun): Promise<RunRow> {
