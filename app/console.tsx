@@ -9,6 +9,7 @@
  * panel. The server decides (`authenticated` on /api/state); the browser never
  * stores tokens (cookie only, same-origin fetch). */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { canResetResolvedBridgeRun, consolePollIntervalMs } from './console-lifecycle'
 import { ThemeToggle } from './theme-toggle'
 
 type Milestone = { label: string, detail: string, at: string }
@@ -278,6 +279,7 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [replaying, setReplaying] = useState(false)
+  const [resetting, setResetting] = useState(false)
   const [openArtifact, setOpenArtifact] = useState<string | null>(null)
   const [artifactJson, setArtifactJson] = useState<string | null>(null)
   /** Generation token for artifact fetches: every new open, close, or run
@@ -392,27 +394,23 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   const readOnly = !state?.authenticated
 
   // Poll while anything can change under the viewer (RULING M3): operators
-  // poll fast through active transitions; in multi-card sessions they also
-  // refresh sessionCards gently while viewing decision_required cards;
-  // visitors poll slower in EVERY state — they cannot trigger state changes
-  // themselves, and must still see an operator's run start and advance.
+  // poll fast through active transitions; poll gently in `ready` so newly
+  // arriving external bridge requests appear without a manual reload; in
+  // multi-card sessions also refresh sessionCards gently while viewing
+  // decision_required or completed cards; visitors poll slower in EVERY state.
+  const pollIntervalMs = consolePollIntervalMs({
+    signInRequired,
+    readOnly,
+    state: state?.state,
+    multiCardBridge: state?.multiCardBridge,
+    sessionCardCount: state?.sessionCards?.length,
+  })
+
   useEffect(() => {
-    if (signInRequired) return
-    if (readOnly) {
-      const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 2000)
-      return () => clearInterval(timer)
-    }
-    const active = state?.state === 'running' || state?.state === 'resuming'
-    if (active) {
-      const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 800)
-      return () => clearInterval(timer)
-    }
-    const watchQueue = state?.state === 'decision_required'
-      && (state.multiCardBridge || (state.sessionCards?.length ?? 0) > 1)
-    if (!watchQueue) return
-    const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 2000)
+    if (pollIntervalMs === null) return
+    const timer = setInterval(() => { void refresh(undefined, { background: true }) }, pollIntervalMs)
     return () => clearInterval(timer)
-  }, [readOnly, state?.state, state?.multiCardBridge, state?.sessionCards?.length, refresh, signInRequired])
+  }, [pollIntervalMs, refresh])
 
   useEffect(() => {
     if (state?.state === 'decision_required' && state?.authenticated) choiceRef.current?.focus()
@@ -536,14 +534,33 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   }
 
   async function resetConsole() {
-    const response = await fetch('/api/state', { method: 'DELETE' }).catch(() => null)
-    if (!response?.ok) { setError(response ? (await response.json()).error : 'RESET_NETWORK_ERROR'); return }
-    selectedRunIdRef.current = null
-    syncRunQueryParam(null)
-    setChoice('')
-    setRationale('')
+    if (resetting) return
+    setResetting(true)
     setError(null)
-    await refresh(null)
+    try {
+      const response = await fetch('/api/state', { method: 'DELETE' }).catch(() => null)
+      if (!response?.ok) {
+        if (response?.status === 401) {
+          await refresh()
+          return
+        }
+        const body = response ? await response.json().catch(() => ({ error: 'RESET_FAILED' })) : null
+        setError(body?.error ?? 'RESET_NETWORK_ERROR')
+        if (response) await refresh()
+        return
+      }
+      selectedRunIdRef.current = null
+      syncRunQueryParam(null)
+      setChoice('')
+      setRationale('')
+      setError(null)
+      artifactRequestRef.current += 1
+      setOpenArtifact(null)
+      setArtifactJson(null)
+      await refresh(null)
+    } finally {
+      setResetting(false)
+    }
   }
 
   async function toggleArtifact(name: string) {
@@ -908,9 +925,10 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
                       <button
                         type="button"
                         onClick={resetConsole}
-                        className="wd-btn-secondary rounded-lg px-4 py-2 text-xs font-medium"
+                        disabled={resetting}
+                        className="wd-btn-secondary rounded-lg px-4 py-2 text-xs font-medium disabled:opacity-40"
                       >
-                        Archive stopped run
+                        {resetting ? 'Archiving…' : 'Archive stopped run'}
                       </button>
                     )}
                   </div>
@@ -1147,6 +1165,28 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
                         )}
                       </div>
                     )}
+
+                    {canResetResolvedBridgeRun(state) && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-4">
+                        <p className="text-xs text-[var(--text-muted)]">
+                          {isMultiCardSession
+                            ? 'All bridge deliveries in this session have resolved. Archive to clear the console for new requests (audit records are retained).'
+                            : 'Delivery has resolved. Archive this bridge run to accept the next external request (audit records are retained).'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={resetConsole}
+                          disabled={resetting}
+                          className="wd-btn-secondary shrink-0 rounded-lg px-3.5 py-1.5 text-xs font-medium disabled:opacity-40"
+                        >
+                          {resetting
+                            ? 'Archiving…'
+                            : isMultiCardSession
+                              ? 'Archive session'
+                              : 'Archive bridge run'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1356,9 +1396,10 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
                         <button
                           type="button"
                           onClick={resetConsole}
-                          className="wd-btn-secondary rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                          disabled={resetting}
+                          className="wd-btn-secondary rounded-lg px-3.5 py-1.5 text-xs font-medium disabled:opacity-40"
                         >
-                          Reset demo
+                          {resetting ? 'Resetting…' : 'Reset demo'}
                         </button>
                       </div>
                     )}
