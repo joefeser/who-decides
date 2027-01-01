@@ -259,6 +259,15 @@ export class ConsoleEngine {
     return this.runs.getCurrentRun(this.tenant)
   }
 
+  private async activeTenantRuns(): Promise<RunRow[]> {
+    await this.ready
+    if (this.runs.listActiveRuns) {
+      return this.runs.listActiveRuns(this.tenant)
+    }
+    const current = await this.runs.getCurrentRun(this.tenant)
+    return current ? [current] : []
+  }
+
   async startRun(retried = false, dispatcher?: AgentDispatcher): Promise<{ runId: string }> {
     await this.ready
     const s = patchScenario
@@ -344,6 +353,7 @@ export class ConsoleEngine {
       milestonesJson: JSON.stringify(milestones), runKind: 'bridge' as const, coordinationKey,
     }
     if (this.multiCardBridge) {
+      if (!this.runs.enqueueBridgeRun) throw new Error('MULTI_CARD_STORE_UNSUPPORTED')
       const enqueued = await this.runs.enqueueBridgeRun(this.tenant, candidate, coordinationKey, this.maxActiveBridgeCards)
       if (!enqueued.ok) return { ok: false, error: enqueued.error }
     } else {
@@ -556,8 +566,7 @@ export class ConsoleEngine {
    * unauthenticated demo defaults. Engine-level callers (tests, scenario,
    * CLI) omit it and keep the honest demo defaults. */
   async submitDecision(choice: string, rationale: string, idempotencyKey?: string, channel?: DecisionChannel, expectedRunId?: string, dispatcher?: AgentDispatcher): Promise<{ ok: boolean, duplicate?: boolean, error?: string }> {
-    await this.ready
-    const activeRuns = await this.runs.listActiveRuns(this.tenant)
+    const activeRuns = await this.activeTenantRuns()
     const session = this.sessionRuns(activeRuns)
     let run: RunRow | undefined
     if (expectedRunId !== undefined) {
@@ -1102,8 +1111,7 @@ export class ConsoleEngine {
    * callers can distinguish "the run changed" from "evidence missing"
    * and never report absence for a run that is not being served (review). */
   async getArtifact(name: string, requestedRunId?: string): Promise<{ runId: string, json: string | undefined } | undefined> {
-    await this.ready
-    const activeRuns = await this.runs.listActiveRuns(this.tenant)
+    const activeRuns = await this.activeTenantRuns()
     const session = this.sessionRuns(activeRuns)
     if (requestedRunId !== undefined) {
       const targeted = session.find(r => r.id === requestedRunId)
@@ -1165,8 +1173,7 @@ export class ConsoleEngine {
   async getState(requestedRunId: string): Promise<ConsoleState | null>
   async getState(requestedRunId?: string): Promise<ConsoleState | null>
   async getState(requestedRunId?: string): Promise<ConsoleState | null> {
-    await this.ready
-    const activeRuns = await this.runs.listActiveRuns(this.tenant)
+    const activeRuns = await this.activeTenantRuns()
     const session = this.sessionRuns(activeRuns)
     if (requestedRunId !== undefined) {
       const targeted = session.find(r => r.id === requestedRunId)

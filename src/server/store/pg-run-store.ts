@@ -104,7 +104,8 @@ export class PostgresRunStore implements RunStore {
           milestones_json TEXT,
           run_kind TEXT NOT NULL DEFAULT 'native',
           coordination_key TEXT,
-          archived INTEGER NOT NULL DEFAULT 0
+          archived INTEGER NOT NULL DEFAULT 0,
+          seq BIGINT GENERATED ALWAYS AS IDENTITY
         );
         CREATE TABLE IF NOT EXISTS artifacts (
           run_id TEXT NOT NULL,
@@ -139,6 +140,7 @@ export class PostgresRunStore implements RunStore {
         ALTER TABLE outbox_ops ADD COLUMN IF NOT EXISTS claimed_at TEXT;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS archived INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS coordination_key TEXT;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS seq BIGINT GENERATED ALWAYS AS IDENTITY;
         ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default';
         -- Insertion order for pre-identity tables: backfills existing rows.
         ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS seq BIGINT GENERATED ALWAYS AS IDENTITY;
@@ -262,7 +264,7 @@ export class PostgresRunStore implements RunStore {
     return this.withTx(async client => {
       await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [LOCK_ENSURE_ACTIVE, tenantId])
       const nativeActive = await client.query(
-        "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind != 'bridge' LIMIT 1",
+        "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind != 'bridge' AND state != 'completed' LIMIT 1",
         [tenantId],
       )
       if (nativeActive.rowCount) return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
@@ -299,7 +301,7 @@ export class PostgresRunStore implements RunStore {
 
   async listActiveRuns(tenantId: string): Promise<RunRow[]> {
     const result = await this.pool.query(
-      'SELECT id, state, phase_changed_at, execution_mode, run_kind FROM runs WHERE archived = 0 AND tenant_id = $1 ORDER BY started_at ASC, id ASC',
+      'SELECT id, state, phase_changed_at, execution_mode, run_kind FROM runs WHERE archived = 0 AND tenant_id = $1 ORDER BY seq ASC',
       [tenantId],
     )
     return result.rows as RunRow[]
@@ -481,12 +483,12 @@ export class PostgresRunStore implements RunStore {
       // while its agent-resume confirmation artifact exists — a stuck run
       // with no confirmation has no repair evidence, so reset is its only
       // recovery and must stay available.
-      // Serialize against decision acquisition BEFORE any check: under
-      // READ COMMITTED a plain check-then-archive interleaves with a
-      // decision transaction committing its outbox op between the two.
-      // Locking the tenant's live run rows first forces that transaction
-      // (whose first write is the runs-row UPDATE) to finish — or wait —
-      // before this transaction looks at anything.
+      // Serialize against intake/reopen AND decision acquisition BEFORE any
+      // check: acquiring LOCK_ENSURE_ACTIVE prevents a concurrent bridge
+      // intake or reopen from inserting a new card after our snapshot, and
+      // locking live rows forces any in-flight decision transaction to finish
+      // (or wait) before this archive checks outbox obligations.
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [LOCK_ENSURE_ACTIVE, tenantId])
       await client.query('SELECT id FROM runs WHERE tenant_id = $1 AND archived = 0 FOR UPDATE', [tenantId])
       const pending = await client.query(
         `SELECT 1 FROM runs r WHERE r.tenant_id = $1 AND r.archived = 0 AND r.decision_json IS NOT NULL

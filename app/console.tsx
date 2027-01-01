@@ -301,11 +301,13 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
     if (isBackground) pollInFlightRef.current = true
     const targetRunId = explicitRunId !== undefined ? explicitRunId : selectedRunIdRef.current
     const requestToken = isBackground ? stateRequestRef.current : (stateRequestRef.current += 1)
+    const controller = isBackground ? new AbortController() : undefined
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 10_000) : undefined
     try {
       const endpoint = targetRunId
         ? `/api/state?run=${encodeURIComponent(targetRunId)}`
         : '/api/state'
-      let response = await fetch(endpoint, { cache: 'no-store' })
+      let response = await fetch(endpoint, { cache: 'no-store', signal: controller?.signal })
       if (stateRequestRef.current !== requestToken) return
       if (response.status === 401) {
         // Private deployments require sign-in before returning any run evidence.
@@ -318,7 +320,7 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
         // clear the stale query parameter and fall back to the default active card.
         selectedRunIdRef.current = null
         syncRunQueryParam(null)
-        response = await fetch('/api/state', { cache: 'no-store' })
+        response = await fetch('/api/state', { cache: 'no-store', signal: controller?.signal })
         if (stateRequestRef.current !== requestToken) return
         if (response.status === 401) {
           setState(null)
@@ -341,7 +343,10 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
           syncRunQueryParam(null)
         }
       }
+    } catch (err) {
+      if (!isBackground) throw err
     } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
       if (isBackground) pollInFlightRef.current = false
     }
   }, [])
@@ -387,9 +392,10 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   const readOnly = !state?.authenticated
 
   // Poll while anything can change under the viewer (RULING M3): operators
-  // poll fast through active transitions; visitors poll slower in EVERY
-  // state — they cannot trigger state changes themselves, and must still
-  // see an operator's run start and advance.
+  // poll fast through active transitions; in multi-card sessions they also
+  // refresh sessionCards gently while viewing decision_required cards;
+  // visitors poll slower in EVERY state — they cannot trigger state changes
+  // themselves, and must still see an operator's run start and advance.
   useEffect(() => {
     if (signInRequired) return
     if (readOnly) {
@@ -397,10 +403,16 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
       return () => clearInterval(timer)
     }
     const active = state?.state === 'running' || state?.state === 'resuming'
-    if (!active) return
-    const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 800)
+    if (active) {
+      const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 800)
+      return () => clearInterval(timer)
+    }
+    const watchQueue = state?.state === 'decision_required'
+      && (state.multiCardBridge || (state.sessionCards?.length ?? 0) > 1)
+    if (!watchQueue) return
+    const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 2000)
     return () => clearInterval(timer)
-  }, [readOnly, state?.state, refresh, signInRequired])
+  }, [readOnly, state?.state, state?.multiCardBridge, state?.sessionCards?.length, refresh, signInRequired])
 
   useEffect(() => {
     if (state?.state === 'decision_required' && state?.authenticated) choiceRef.current?.focus()

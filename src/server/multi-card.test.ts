@@ -220,6 +220,30 @@ test('multi-card intake refuses bridge cards when a native run is active and cla
     await engine.startRun()
     const refused = await engine.startBridgeRun(cardEnvelope(1), PRINCIPAL)
     assert.deepEqual(refused, { ok: false, error: 'ACTIVE_RUN_EXISTS' })
+
+    // Once the native run completes (even if unarchived), multi-card bridge intake succeeds cleanly.
+    const db = new Database(path.join(dir, 'state.db'))
+    try {
+      db.prepare('UPDATE runs SET phase_changed_at = ?').run(new Date(Date.now() - 10_000).toISOString())
+    } finally {
+      db.close()
+    }
+    assert.equal((await engine.submitDecision('defer', 'complete native run', 'nat-done')).ok, true)
+    const db2 = new Database(path.join(dir, 'state.db'))
+    try {
+      db2.prepare('UPDATE runs SET phase_changed_at = ?').run(new Date(Date.now() - 10_000).toISOString())
+    } finally {
+      db2.close()
+    }
+    assert.equal((await engine.getState()).state, 'completed')
+
+    const b1 = await engine.startBridgeRun(cardEnvelope(1), PRINCIPAL)
+    const b2 = await engine.startBridgeRun(cardEnvelope(2), PRINCIPAL)
+    assert.equal(b1.ok, true)
+    assert.equal(b2.ok, true)
+    if (b1.ok && b2.ok) {
+      assert.deepEqual((await engine.getState()).sessionCards.map(c => c.runId), [b1.runId, b2.runId])
+    }
   } finally {
     if (savedMulti === undefined) delete process.env.WD_BRIDGE_MULTI_CARD
     else process.env.WD_BRIDGE_MULTI_CARD = savedMulti
@@ -575,6 +599,28 @@ test('HTTP routes support multi-card intake, ?run= selection, artifact isolation
     )
     assert.equal(staleArtRes.status, 409)
     assert.deepEqual(await staleArtRes.json(), { ok: false, error: 'RUN_CHANGED' })
+
+    // Explicit empty ?run= on artifacts route is rejected (400 INVALID_RUN_ID) rather than serving another card.
+    const emptyArtRes = await getArtifact(
+      new Request('http://localhost:3100/api/artifacts/decision-request?run=') as unknown as NextRequest,
+      { params: Promise.resolve({ name: 'decision-request' }) },
+    )
+    assert.equal(emptyArtRes.status, 400)
+    assert.deepEqual(await emptyArtRes.json(), { ok: false, error: 'INVALID_RUN_ID' })
+
+    // In private-local profile, unauthenticated multi-card state and artifact reads fail closed with 401.
+    process.env.WD_PROFILE = 'private-local'
+    try {
+      const deniedState = await getState(new Request(`http://localhost:3100/api/state?run=${encodeURIComponent(runIds[0])}`) as unknown as NextRequest)
+      assert.equal(deniedState.status, 401)
+      const deniedArt = await getArtifact(
+        new Request(`http://localhost:3100/api/artifacts/decision-request?run=${encodeURIComponent(runIds[0])}`) as unknown as NextRequest,
+        { params: Promise.resolve({ name: 'decision-request' }) },
+      )
+      assert.equal(deniedArt.status, 401)
+    } finally {
+      delete process.env.WD_PROFILE
+    }
 
     // ONE operator login cookie decides all 4 cards via POST /api/decision.
     const login = await loginOperator(passcode)

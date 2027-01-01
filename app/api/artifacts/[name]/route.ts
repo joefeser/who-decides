@@ -17,12 +17,16 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (denied) return denied
   const { name } = await params
   const searchParams = request.nextUrl?.searchParams ?? new URL(request.url).searchParams
+  const hasRunParam = searchParams.has('run')
   const expectedRun = searchParams.get('run')
-  const artifact = await engine.getArtifact(name, expectedRun !== null && expectedRun !== '' ? expectedRun : undefined)
+  if (hasRunParam && (!expectedRun || expectedRun.trim().length === 0 || expectedRun.length > 128)) {
+    return NextResponse.json({ ok: false, error: 'INVALID_RUN_ID' }, { status: 400 })
+  }
+  const artifact = await engine.getArtifact(name, hasRunParam ? expectedRun! : undefined)
   if (artifact === undefined) {
     return NextResponse.json({ ok: false, error: 'ARTIFACT_NOT_FOUND' }, { status: 404 })
   }
-  if (expectedRun !== null && expectedRun !== '' && expectedRun !== artifact.runId) {
+  if (hasRunParam && expectedRun !== artifact.runId) {
     return NextResponse.json({ ok: false, error: 'RUN_CHANGED' }, { status: 409 })
   }
   if (artifact.json === undefined) {

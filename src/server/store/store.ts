@@ -138,12 +138,15 @@ export interface RunStore {
    * transaction seam cannot guarantee its callback's statements execute on
    * the same connection (review finding). */
   ensureActiveRun(tenantId: string, candidate: NewRun): Promise<RunRow>
-  /** Multi-card bridge intake: atomically checks native exclusivity, duplicate
-   * coordination key, and bounded queue capacity before inserting a new
-   * provisioning bridge run. */
-  enqueueBridgeRun(tenantId: string, candidate: NewRun, coordinationKey: string, maxActive: number): Promise<EnqueueBridgeRunResult>
-  /** Non-archived runs for this tenant in deterministic queue order. */
-  listActiveRuns(tenantId: string): Promise<RunRow[]>
+  /** Optional multi-card bridge intake: atomically checks native exclusivity,
+   * duplicate coordination key, and bounded queue capacity before inserting a
+   * new provisioning bridge run. Built-in SQLite and Postgres stores implement
+   * this; optional so external single-run RunStore adapters stay compatible. */
+  enqueueBridgeRun?(tenantId: string, candidate: NewRun, coordinationKey: string, maxActive: number): Promise<EnqueueBridgeRunResult>
+  /** Optional non-archived runs for this tenant in deterministic queue order.
+   * Built-in SQLite and Postgres stores implement this; engine falls back to
+   * getCurrentRun for external single-run RunStore adapters. */
+  listActiveRuns?(tenantId: string): Promise<RunRow[]>
   getCurrentRun(tenantId: string): Promise<RunRow | undefined>
   insertRun(run: NewRun): Promise<void>
   /** Compare-and-swap phase transition: applies only when the run is still

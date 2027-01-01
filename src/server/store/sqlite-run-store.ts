@@ -198,7 +198,7 @@ export class SqliteRunStore implements RunStore {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const nativeActive = this.db
-        .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind != 'bridge' LIMIT 1")
+        .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind != 'bridge' AND state != 'completed' LIMIT 1")
         .get(tenantId)
       if (nativeActive) {
         this.db.exec('COMMIT')
