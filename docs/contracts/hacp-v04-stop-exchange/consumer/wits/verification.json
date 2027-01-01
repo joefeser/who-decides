@@ -1,0 +1,55 @@
+{
+  "verifierCommit": "fceeb6c67503d0a16f77ccb65bb24db8eaefb9f5",
+  "files": {
+    "absent.stop.json": "a4315763a29b1fac0b1181b7ca97047c3262ebe5d88aaa8d169c713e68a1412d",
+    "absent.readback.json": "a1818c59f1ec98153b9193d4f54e9ce69848d6173a3be066130334dbecacf70a",
+    "absent.native-outcome.json": "df6d9207b9651127f131ad1132ae5d256f4ae1d6e34f14ce87b1826c9e68ebbd",
+    "present.stop.json": "ed6ad09f98b433478c714d8b3a4f12f2c92701e8f52808f1486b62215fa87cdc",
+    "present.readback.json": "046997624a34bb346ba6bdefe29ca87c20ac8b9ee47b209ce8c14c45da0c908c",
+    "present.native-outcome.json": "d6dfee8efa94b0a1dbaa55a92b2949eea4c03fa2e6aae0fab53060a4237e9fe7",
+    "original-work.json": "710704ee5b4ae957ce11d9793471744dcfca51be3c7c1364ba83eb1218f24ecc",
+    "acceptance.json": "d0c63062de2e37e9a5070633a7cbf70a1e5718cb401d93da80b9542fdf450666",
+    "admission-control.json": "2d04e3e62791d2c860527fa9bccbdee019cfe9bc5b87324248a7084a218c95c6",
+    "revocation.json": "58efa6d8156889fa86bfd288b85e2d82758cf5c1e11416938bc38b710172a4f6"
+  },
+  "results": [
+    {
+      "name": "absent-matches",
+      "diagnostics": []
+    },
+    {
+      "name": "present-matches",
+      "diagnostics": []
+    },
+    {
+      "name": "decision-readback-omitted",
+      "diagnostics": [
+        "STOP_READBACK_UNAVAILABLE"
+      ]
+    },
+    {
+      "name": "claimed-absence-contradicted",
+      "diagnostics": [
+        "STOP_DECISION_BASIS_MISMATCH"
+      ]
+    },
+    {
+      "name": "decision-readback-different",
+      "diagnostics": [
+        "STOP_DECISION_BASIS_MISMATCH"
+      ]
+    },
+    {
+      "name": "packet-readback-different",
+      "diagnostics": [
+        "STOP_PACKET_MISMATCH"
+      ]
+    },
+    {
+      "name": "invocation-readback-different",
+      "diagnostics": [
+        "STOP_ATTEMPT_MISMATCH"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "packet": {
+    "recordKind": "hacp.v0_3_candidate.task_packet",
+    "schemaVersion": "hacp-0.3-candidate",
+    "packetId": "wd-v04-stop-packet-001",
+    "sourceContext": {
+      "humanRequest": "Attempt the fixed local observation only for the exact authenticated successor approval.",
+      "sourceRefs": [
+        "repo://joefeser/who-decides/docs/contracts/hacp-v04-stop-exchange"
+      ]
+    },
+    "requestedScope": [
+      "observe the fixed synthetic local payload"
+    ],
+    "loopPolicy": {
+      "mode": "single_pass",
+      "ceiling": 0,
+      "counter": 0,
+      "incrementTrigger": "separate_authenticated_successor_approval",
+      "claimAttemptLimit": 1,
+      "automaticRetryAllowed": false,
+      "boundaryStatement": "One local synthetic attempt; no retry, provider call, or external effect."
+    },
+    "forbiddenEffects": [
+      "provider_calls",
+      "network_callbacks",
+      "github_mutation",
+      "real_effects"
+    ],
+    "expectedEvidence": [
+      "native admission result",
+      "durable claim count",
+      "durable start count"
+    ],
+    "stopConditions": [
+      "missing successor approval",
+      "decision mismatch",
+      "packet mismatch",
+      "invocation mismatch"
+    ],
+    "profileRefs": [
+      "hacp-accountable-continuation-v0.3-candidate"
+    ],
+    "boundaryStatement": "This packet requests a synthetic local probe and grants no authority.",
+    "digest": {
+      "algorithm": "sha256",
+      "canonicalization": "json-rfc8785-jcs",
+      "digestDomain": "io.hacp.task-packet.v0.3-candidate",
+      "value": "8c5dd64e9fe25e34bdf5afbaacc12cd2386a6385a0edc59e4a94ad48e4f3e942"
+    }
+  },
+  "successorInvocationId": "wd-attempt-missing-successor-approval"
+}

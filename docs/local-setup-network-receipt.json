@@ -1,0 +1,61 @@
+{
+  "schema": "private-local-native-audit.v1",
+  "generatorSha256": "448df979307a37aca439e7e9dd371d26888bc2d4cbfc29425ea36cf9b2c83087",
+  "observerSha256": "5401872205a9e38b615644383e28fd1674bf7b575f2260d138d5eee36781c01e",
+  "boundedProjectedInputSha256": "7e358cc3ed761408a403c75a3ba5afde6c29b6fa805ef2e4a4e0d7aec9cb22af",
+  "summary": {
+    "browser": {
+      "events": 120,
+      "loadedProcesses": 8,
+      "denied": {
+        "connect 2001:4860:4860::8888:443": 19,
+        "connect 192.0.2.1:443": 1
+      }
+    },
+    "servers": {
+      "events": 14,
+      "loadedProcesses": 6,
+      "denied": {}
+    },
+    "proof": {
+      "events": 87,
+      "loadedProcesses": 19,
+      "denied": {
+        "connect 1.1.1.1:443": 1
+      }
+    },
+    "calibration": {
+      "events": 10,
+      "loadedProcesses": 3,
+      "denied": {
+        "connect 192.0.2.1:443": 3,
+        "sendto 192.0.2.1:443": 1,
+        "sendmsg 192.0.2.1:443": 1,
+        "connectx 192.0.2.1:443": 1,
+        "getaddrinfo nonlocal-name:0": 1
+      }
+    },
+    "page": {
+      "attempts": 505,
+      "externalAttempts": 0,
+      "serviceWorkers": 0
+    }
+  },
+  "recovery": {
+    "passed": true,
+    "commits": {
+      "chopin": "f39b6902e11d77469ac7ed1712d392d4a69dca64",
+      "whoDecides": "022aa7cf55cbd030dbfb231db21357eb7b0114a1"
+    },
+    "sourceDiffSha256": {
+      "chopin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "whoDecides": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "generatorSha256": "88e14fa7df3f891ec5318b755b87cd274d319d60e1240ff8cbf37c5165071314",
+    "inputSha256": "79b4f2420347373b54889022d02bf663326ddb04e38008768cf573cd1c9babd1"
+  },
+  "limitations": [
+    "Browser IPv6 reachability probes and deliberate canaries are retained in denied counts.",
+    "Standard socket/DNS APIs in the tested process trees; not malicious direct syscalls or arbitrary future extensions."
+  ]
+}

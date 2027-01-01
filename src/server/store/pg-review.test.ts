@@ -52,6 +52,125 @@ test('discrete WD_PG fields do not require WD_PG_HOST', () => {
 })
 
 if (skipWhenNoPostgres('store-review-pg suite')) {
+  test('archive serializes against a committed decision op under READ COMMITTED', async () => {
+    const tenant = randomUUID()
+    const store = new PostgresRunStore(pgConfig())
+    await store.initialize()
+    const run = await store.ensureActiveRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const })
+    const op = { runId: run.id, opKey: `wd:${run.id}:answer`, kind: 'answer' as const, targetSystem: 'chopin', payloadJson: '{"tool":"answer_decision"}' }
+    const holder = new Pool(pgConfig())
+    const client = await holder.connect()
+    try {
+      // The decision commits its op first; an external holder then pins the
+      // run row so the archive visibly queues on its leading FOR UPDATE
+      // instead of slipping a check past the committed op.
+      const decided = await store.acquireDecisionIntent(run.id, 'inv-b', '{"choice":"approve"}', op)
+      assert.ok(decided.decision_json)
+      await client.query('BEGIN')
+      await client.query('SELECT id FROM runs WHERE id = $1 FOR UPDATE', [run.id])
+      const archiving = store.archiveTenantRuns(tenant)
+      await delay(50)
+      await client.query('COMMIT')
+      await assert.rejects(() => archiving, /BRIDGE_OPS_UNRESOLVED/)
+    } finally {
+      await client.query('ROLLBACK').catch(() => {})
+      client.release()
+      await holder.end()
+      await store.close()
+    }
+  })
+
+  test('a claim reports the state it replaced, as the store held it', async () => {
+    const tenant = randomUUID()
+    const store = new PostgresRunStore(pgConfig())
+    await store.initialize()
+    try {
+      const run = await store.ensureActiveRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const })
+      const opKey = `wd:${run.id}:answer`
+      await store.acquireDecisionIntent(run.id, 'inv-b', '{"choice":"approve"}', { runId: run.id, opKey, kind: 'answer', targetSystem: 'chopin', payloadJson: '{"tool":"answer_decision"}' })
+      assert.deepEqual(await store.claimOutboxAttempt(run.id, opKey, 'owner-a', 't1'), { status: 'pending', resultJson: null })
+      // Held by owner-a: another owner is refused and learns nothing.
+      assert.equal(await store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't2'), undefined)
+      assert.equal(await store.claimOutboxAttempt(run.id, 'missing-op', 'owner-b', 't2'), undefined)
+      const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
+      // Only the owner of the live claim resolves it.
+      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2a', 'owner-b'), false)
+      assert.equal(await store.resolveOutboxOp(run.id, opKey, 'unknown', resultJson, 't2b', 'owner-a'), true)
+      assert.deepEqual(await store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't3'), { status: 'unknown', resultJson })
+    } finally {
+      await store.close()
+    }
+  })
+
+  test('a waiting claim reads the state the first claimer committed, not one from before (READ COMMITTED)', async () => {
+    const tenant = randomUUID()
+    const waiter = 'wd-claim-waiter-' + randomUUID().slice(0, 8)
+    const store = new PostgresRunStore(configWithOptions('-c default_transaction_isolation=READ\\ committed', waiter))
+    await store.initialize()
+    const holder = new Pool(pgConfig())
+    const client = await holder.connect()
+    try {
+      const run = await store.ensureActiveRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const })
+      const opKey = `wd:${run.id}:answer`
+      await store.acquireDecisionIntent(run.id, 'inv-b', '{"choice":"approve"}', { runId: run.id, opKey, kind: 'answer', targetSystem: 'chopin', payloadJson: '{"tool":"answer_decision"}' })
+
+      // A first claimer holds the op row in an open transaction and, inside
+      // it, resolves the op unknown — an attempt that sent and lost its
+      // response, moments before committing.
+      const resultJson = JSON.stringify({ outcome: 'unknown', detail: 'response lost', sent: true })
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED')
+      await client.query('SELECT op_key FROM outbox_ops WHERE run_id = $1 AND op_key = $2 FOR UPDATE', [run.id, opKey])
+      await client.query("UPDATE outbox_ops SET status = 'unknown', result_json = $3, claim_owner = NULL WHERE run_id = $1 AND op_key = $2", [run.id, opKey, resultJson])
+
+      // The second claimer queues on that row, then reads what was committed.
+      // It is this claimer that must be seen waiting — by its own connection
+      // name — not merely some lock somewhere in the cluster.
+      const queued = store.claimOutboxAttempt(run.id, opKey, 'owner-b', 't2')
+      let waiting = false
+      for (let i = 0; i < 500 && !waiting; i++) {
+        const blocked = await pgQuery(
+          'SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = $1 AND NOT l.granted AND a.application_name = $2',
+          ['transactionid', waiter])
+        waiting = Number(blocked.rows[0].n) > 0
+        if (!waiting) await delay(10)
+      }
+      assert.equal(waiting, true, 'the second claimer waited on the row the first holds')
+      await client.query('COMMIT')
+      assert.deepEqual(await queued, { status: 'unknown', resultJson }, 'the claim read the committed state, not the pending one it would have seen before')
+    } finally {
+      await client.query('ROLLBACK').catch(() => {})
+      client.release()
+      await holder.end()
+      await store.close()
+    }
+  })
+
+  test('a decision racing the archive never strands its op (READ COMMITTED)', async () => {
+    const store = new PostgresRunStore(pgConfig())
+    await store.initialize()
+    try {
+      for (let i = 0; i < 20; i++) {
+        const tenant = randomUUID()
+        const run = await store.ensureActiveRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const })
+        const op = { runId: run.id, opKey: `wd:${run.id}:answer`, kind: 'answer' as const, targetSystem: 'chopin', payloadJson: '{"tool":"answer_decision"}' }
+        const decision = store.acquireDecisionIntent(run.id, 'inv-b', '{"choice":"approve"}', op)
+        const archive = store.archiveTenantRuns(tenant).then(() => 'ok', (err: Error) => err.message)
+        const [decided, archived] = await Promise.all([decision, archive])
+        if (archived === 'ok') {
+          assert.equal(decided.decision_json, null, 'an archive that won must leave the decision refused')
+          const stranded = await pgQuery(
+            'SELECT count(*)::int AS n FROM outbox_ops o JOIN runs r ON r.id = o.run_id WHERE r.tenant_id = $1 AND r.archived = 0', [tenant])
+          assert.equal(Number(stranded.rows[0].n), 0, 'no op is left recorded behind the archive')
+        } else {
+          assert.match(archived, /BRIDGE_OPS_UNRESOLVED|DECISION_IN_PROGRESS/)
+          assert.ok(decided.decision_json, 'a refused archive must mean the decision committed')
+        }
+      }
+    } finally {
+      await store.close()
+    }
+  })
+
   test('a contended replay rechecks expiry before reading the winner', async () => {
     const store = new PostgresReceiptStore(pgConfig())
     const d = { ...decision(), expiresAt: new Date(Date.now() + 1500).toISOString() }
@@ -277,5 +396,61 @@ if (WD_TEST_PG_URL) {
       await assert.rejects(store.archiveTenantRuns(tenant), /DECISION_IN_PROGRESS/)
       assert.equal(Number((await store.getRunRow(active.id))!.archived), 0)
     } finally { await store.close() }
+  })
+
+  test('multi-card enqueueBridgeRun, listActiveRuns, and supersedeBridgeRun enforce atomicity and sibling isolation', async () => {
+    const store = new PostgresRunStore(pgConfig())
+    const tenant = randomUUID()
+    try {
+      await store.initialize()
+      const c1 = { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-1' }
+      const c2 = { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-2' }
+      const c3 = { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-3' }
+
+      assert.equal((await store.enqueueBridgeRun(tenant, c1, 'key-1', 2)).ok, true)
+      assert.equal((await store.enqueueBridgeRun(tenant, c2, 'key-2', 2)).ok, true)
+      assert.deepEqual(await store.enqueueBridgeRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null }, 'key-1', 2), { ok: false, error: 'DUPLICATE_BRIDGE_CARD' })
+      assert.deepEqual(await store.enqueueBridgeRun(tenant, c3, 'key-3', 2), { ok: false, error: 'BRIDGE_QUEUE_FULL' })
+
+      const active = await store.listActiveRuns(tenant)
+      assert.deepEqual(active.map(r => r.id), [c1.id, c2.id])
+
+      // Confirm c1 outbox op and supersede ONLY c1; c2 must stay active.
+      const opKey = `wd:${c1.id}:answer`
+      await store.acquireDecisionIntent(c1.id, 'inv-b', '{"choice":"approve"}', { runId: c1.id, opKey, kind: 'answer', targetSystem: 'chopin', payloadJson: '{}' })
+      await store.claimOutboxAttempt(c1.id, opKey, 'owner-a', new Date().toISOString())
+      await store.resolveOutboxOp(c1.id, opKey, 'confirmed', '{"outcome":"confirmed"}', new Date().toISOString(), 'owner-a')
+
+      const reopened = { ...candidate(tenant), id: `run-reopen-${randomUUID()}`, runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-1-v2' }
+      const nextId = await store.supersedeBridgeRun(tenant, c1.id, reopened, [])
+      assert.equal(nextId, reopened.id)
+
+      const after = await store.listActiveRuns(tenant)
+      assert.deepEqual(after.map(r => r.id).sort(), [c2.id, reopened.id].sort())
+      assert.equal(Number((await store.getRunRow(c1.id))?.archived), 1)
+
+      // Legacy NULL-key bridge row is backfilled from its persisted decision-request artifact before duplicate check.
+      const legacyTenant = randomUUID()
+      const legacy = { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: null }
+      await store.insertRun(legacy)
+      const legacyEnv = {
+        schema: 'who-decides.decision-request.v0',
+        sourceSystem: 'chopin',
+        question: 'Legacy?',
+        options: [{ id: 'approve' }, { id: 'defer' }],
+        coordination: { documentId: 'doc-legacy', questionId: 'q-legacy', revision: 4 },
+        contextRefs: ['chopin:doc:doc-legacy'],
+        digests: [{ algorithm: 'sha256', value: 'a'.repeat(64) }],
+      }
+      await store.storeArtifact({ runId: legacy.id, tenantId: legacyTenant, name: 'decision-request', kind: 'decision-request', valid: true, json: JSON.stringify(legacyEnv) })
+      const { bridgeCoordinationKey } = await import('./store')
+      const legacyKey = bridgeCoordinationKey(legacyEnv.coordination)
+      assert.deepEqual(
+        await store.enqueueBridgeRun(legacyTenant, { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null }, legacyKey, 5),
+        { ok: false, error: 'DUPLICATE_BRIDGE_CARD' },
+      )
+    } finally {
+      await store.close()
+    }
   })
 }

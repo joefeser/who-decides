@@ -1,0 +1,33 @@
+{
+  "recordKind": "hacp.v0_4_candidate.stop_response",
+  "schemaVersion": "hacp-0.4-candidate",
+  "stopId": "stop-wd-attempt-missing-successor-approval",
+  "packet": {
+    "id": "wd-v04-stop-packet-001",
+    "digest": {
+      "algorithm": "sha256",
+      "canonicalization": "json-rfc8785-jcs",
+      "digestDomain": "io.hacp.task-packet.v0.3-candidate",
+      "value": "8c5dd64e9fe25e34bdf5afbaacc12cd2386a6385a0edc59e4a94ad48e4f3e942"
+    }
+  },
+  "decisionBasis": {
+    "kind": "absent"
+  },
+  "profileId": "hacp-accountable-continuation-v0.3-candidate",
+  "successorInvocationId": "wd-attempt-missing-successor-approval",
+  "stopReason": "MISSING_AUTHORITY",
+  "whatDoesNotLineUp": "No successor approval was presented to the native admission boundary.",
+  "evidenceRefs": [
+    "evidence://synthetic/who-decides/wd-attempt-missing-successor-approval/attempt-readback"
+  ],
+  "minimalCorrection": "Obtain a fresh authenticated approval bound to the exact packet, action, and successor.",
+  "successorWorkBegan": false,
+  "boundaryStatement": "Observed local refusal with no admitted start; this does not prove absence outside the declared local store.",
+  "digest": {
+    "algorithm": "sha256",
+    "canonicalization": "json-rfc8785-jcs",
+    "digestDomain": "io.hacp.stop-response.v0.4-candidate",
+    "value": "e1762f0e157e2d9e5fb6b1dbab8b9aa4bd219794b1096433903abbfa492a085c"
+  }
+}

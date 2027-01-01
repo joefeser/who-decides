@@ -1,0 +1,27 @@
+{
+  "reportRef": {
+    "id": "report_wits_v04_original",
+    "digest": {
+      "algorithm": "sha256",
+      "canonicalization": "json-rfc8785-jcs",
+      "digestDomain": "io.hacp.agent-report.v0.3-candidate",
+      "value": "5251913d1b3e05582f26895f847c6df53bab3eb5973c92fc9b371981f90ea31a"
+    }
+  },
+  "pending": {
+    "authorityActions": 0,
+    "acceptedAdmissions": 0,
+    "recordedStarts": 0
+  },
+  "acceptedBeforeAttempt": {
+    "authorityActions": 0,
+    "acceptedAdmissions": 0,
+    "recordedStarts": 0
+  },
+  "action": {
+    "actionId": "01a2ab24-e01e-7f5a-8027-22e70163f1da",
+    "action": "approve",
+    "digest": "sha256:76cf2ab9f18a0478269c4113cfc927f696a10fa434ad523daa73ba2052d20105"
+  },
+  "executionAuthorized": false
+}

@@ -1,0 +1,58 @@
+{
+  "packet": {
+    "recordKind": "hacp.v0_3_candidate.task_packet",
+    "schemaVersion": "hacp-0.3-candidate",
+    "packetId": "taskpkt_wits_01a2ab24_e01e_7f5a_8027_22e70163f1da",
+    "sourceContext": {
+      "humanRequest": "Accept this exact synthetic report?",
+      "sourceRefs": [
+        "wits://case/9fbe185a-0494-487d-bfd0-79a4326f8201/product-decisions/01a2ab24-e012-7348-aa7f-147d5b18f571",
+        "wits://product-decision-action/01a2ab24-e01e-7f5a-8027-22e70163f1da"
+      ]
+    },
+    "requestedScope": [
+      "Run one local conformance check against the accepted synthetic review."
+    ],
+    "loopPolicy": {
+      "mode": "single_pass",
+      "ceiling": 0,
+      "counter": 0,
+      "incrementTrigger": "post_return_human_approval_of_another_packet",
+      "claimAttemptLimit": 1,
+      "automaticRetryAllowed": false,
+      "boundaryStatement": "One bounded successor only; a later continuation requires another human decision."
+    },
+    "forbiddenEffects": [
+      "merge",
+      "deploy",
+      "provider_or_model_invocation",
+      "external_mutation",
+      "accept_risk"
+    ],
+    "expectedEvidence": [
+      "human decision",
+      "consumption receipt",
+      "agent report or stop response"
+    ],
+    "stopConditions": [
+      "missing human decision",
+      "scope mismatch",
+      "stale or revoked decision",
+      "unsupported continuation extension"
+    ],
+    "profileRefs": [
+      "hacp-accountable-continuation-v0.3-candidate"
+    ],
+    "boundaryStatement": "This packet is a non-authorizing projection of requested work. It does not launch or approve a successor.",
+    "digest": {
+      "algorithm": "sha256",
+      "canonicalization": "json-rfc8785-jcs",
+      "digestDomain": "io.hacp.task-packet.v0.3-candidate",
+      "value": "3edbfc83616d1263439f419e5e8e7634ff3821877829f1c01204575ed9293c6b"
+    }
+  },
+  "successorInvocationId": "invoke_wits_v04_absent",
+  "decisionReadback": {
+    "kind": "absent"
+  }
+}
