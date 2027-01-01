@@ -21,6 +21,7 @@ jobs:
       - run: npm run test:machine-auth
       - run: npm run test:dispatch
       - run: npm run test:console
+      - run: npm run test:bridge
       - run: npm run test:artifacts
       - run: npm run test:live-loop
       - run: npm run test:consumption

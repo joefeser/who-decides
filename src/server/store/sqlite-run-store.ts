@@ -16,7 +16,7 @@
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import type { RunStore, RunRow, NewRun, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
+import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 const WAL_RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4))
 
@@ -58,6 +58,7 @@ export class SqliteRunStore implements RunStore {
         replay_json TEXT,
         milestones_json TEXT,
         run_kind TEXT NOT NULL DEFAULT 'native',
+        coordination_key TEXT,
         archived INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS artifacts (
@@ -93,21 +94,28 @@ export class SqliteRunStore implements RunStore {
     try { this.db.exec("ALTER TABLE outbox_ops ADD COLUMN claimed_at TEXT") } catch { /* column exists */ }
     try { this.db.exec("ALTER TABLE artifacts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'") } catch { /* column exists */ }
     try { this.db.exec('ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0') } catch { /* column exists */ }
+    try { this.db.exec('ALTER TABLE runs ADD COLUMN coordination_key TEXT') } catch { /* column exists */ }
   }
 
   async supersedeBridgeRun(tenantId: string, priorId: string, candidate: NewRun, artifacts: StoredArtifact[]): Promise<string> {
     return this.db.transaction(() => {
       const existing = this.db.prepare('SELECT id FROM runs WHERE id = ? AND tenant_id = ?').get(candidate.id, tenantId) as { id: string } | undefined
       if (existing) return existing.id
-      const current = this.db.prepare('SELECT id, run_kind FROM runs WHERE archived = 0 AND tenant_id = ? ORDER BY started_at DESC LIMIT 1').get(tenantId) as { id: string, run_kind: string } | undefined
-      if (current?.id !== priorId || current.run_kind !== 'bridge') throw new Error('RUN_CHANGED')
+      const prior = this.db.prepare('SELECT id, run_kind FROM runs WHERE id = ? AND archived = 0 AND tenant_id = ?').get(priorId, tenantId) as { id: string, run_kind: string } | undefined
+      if (!prior || prior.run_kind !== 'bridge') throw new Error('RUN_CHANGED')
       const ops = this.db.prepare('SELECT status FROM outbox_ops WHERE run_id = ?').all(priorId) as { status: string }[]
       if (ops.length !== 1 || ops[0].status !== 'confirmed') throw new Error('PRIOR_DELIVERY_UNCONFIRMED')
       if (candidate.tenantId !== tenantId || artifacts.some(a => a.tenantId !== tenantId || a.runId !== candidate.id)) throw new Error('CYCLE_SCOPE_MISMATCH')
+      if (candidate.coordinationKey) {
+        const duplicate = this.db
+          .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind = 'bridge' AND id != ? AND coordination_key = ? LIMIT 1")
+          .get(tenantId, priorId, candidate.coordinationKey)
+        if (duplicate) throw new Error('DUPLICATE_BRIDGE_CARD')
+      }
       this.db.prepare('UPDATE runs SET archived = 1 WHERE id = ? AND tenant_id = ?').run(priorId, tenantId)
-      this.db.prepare("INSERT INTO runs (id,state,tenant_id,invocation_a,started_at,phase_changed_at,milestones_json,run_kind) VALUES (?,'decision_required',?,NULL,?,?,?,'bridge')")
-        .run(candidate.id, tenantId, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson)
-      for (const a of artifacts) this.db.prepare('INSERT INTO artifacts (run_id,tenant_id,name,kind,valid,json) VALUES (?,?,?,?,?,?)').run(a.runId,a.tenantId,a.name,a.kind,a.valid ? 1 : 0,a.json)
+      this.db.prepare("INSERT INTO runs (id,state,tenant_id,invocation_a,started_at,phase_changed_at,milestones_json,run_kind,coordination_key) VALUES (?,'decision_required',?,NULL,?,?,?,'bridge',?)")
+        .run(candidate.id, tenantId, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.coordinationKey ?? null)
+      for (const a of artifacts) this.db.prepare('INSERT INTO artifacts (run_id,tenant_id,name,kind,valid,json) VALUES (?,?,?,?,?,?)').run(a.runId, a.tenantId, a.name, a.kind, a.valid ? 1 : 0, a.json)
       return candidate.id
     }).immediate()
   }
@@ -126,14 +134,66 @@ export class SqliteRunStore implements RunStore {
         return existing
       }
       this.db
-        .prepare('INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(candidate.id, 'provisioning', candidate.tenantId, candidate.invocationA, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.executionMode ?? 'deterministic', candidate.runKind ?? 'native')
+        .prepare('INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind, coordination_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(candidate.id, 'provisioning', candidate.tenantId, candidate.invocationA, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.executionMode ?? 'deterministic', candidate.runKind ?? 'native', candidate.coordinationKey ?? null)
       this.db.exec('COMMIT')
       return { id: candidate.id, state: 'provisioning', phase_changed_at: candidate.phaseChangedAt, execution_mode: candidate.executionMode ?? 'deterministic', run_kind: candidate.runKind ?? 'native' }
     } catch (err) {
       this.db.exec('ROLLBACK')
       throw err
     }
+  }
+
+  async enqueueBridgeRun(tenantId: string, candidate: NewRun, coordinationKey: string, maxActive: number): Promise<EnqueueBridgeRunResult> {
+    if (candidate.tenantId !== tenantId) throw new Error('TENANT_SCOPE_MISMATCH')
+    const cap = Number.isFinite(maxActive) ? Math.max(0, Math.trunc(maxActive)) : 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const nativeActive = this.db
+        .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind != 'bridge' LIMIT 1")
+        .get(tenantId)
+      if (nativeActive) {
+        this.db.exec('COMMIT')
+        return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
+      }
+      const duplicate = this.db
+        .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind = 'bridge' AND coordination_key = ? LIMIT 1")
+        .get(tenantId, coordinationKey)
+      if (duplicate) {
+        this.db.exec('COMMIT')
+        return { ok: false, error: 'DUPLICATE_BRIDGE_CARD' }
+      }
+      const countRow = this.db
+        .prepare("SELECT COUNT(*) AS n FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind = 'bridge'")
+        .get(tenantId) as { n: number }
+      if (countRow.n >= cap) {
+        this.db.exec('COMMIT')
+        return { ok: false, error: 'BRIDGE_QUEUE_FULL' }
+      }
+      this.db
+        .prepare("INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind, coordination_key) VALUES (?, 'provisioning', ?, NULL, ?, ?, ?, ?, 'bridge', ?)")
+        .run(candidate.id, tenantId, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.executionMode ?? 'deterministic', coordinationKey)
+      this.db.exec('COMMIT')
+      return {
+        ok: true,
+        run: {
+          id: candidate.id,
+          state: 'provisioning',
+          phase_changed_at: candidate.phaseChangedAt,
+          execution_mode: candidate.executionMode ?? 'deterministic',
+          run_kind: 'bridge',
+        },
+      }
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  async listActiveRuns(tenantId: string): Promise<RunRow[]> {
+    return this.db
+      .prepare('SELECT id, state, phase_changed_at, execution_mode, run_kind FROM runs WHERE archived = 0 AND tenant_id = ? ORDER BY rowid ASC')
+      .all(tenantId) as RunRow[]
   }
 
   async acquireDecisionIntent(runId: string, invocationB: string, decisionJson: string, outboxOp?: NewOutboxOp): Promise<DecisionIntentRow> {
@@ -222,8 +282,8 @@ export class SqliteRunStore implements RunStore {
 
   async insertRun(run: NewRun): Promise<void> {
     this.db
-      .prepare('INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(run.id, 'provisioning', run.tenantId, run.invocationA, run.startedAt, run.phaseChangedAt, run.milestonesJson, run.executionMode ?? 'deterministic', run.runKind ?? 'native')
+      .prepare('INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind, coordination_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(run.id, 'provisioning', run.tenantId, run.invocationA, run.startedAt, run.phaseChangedAt, run.milestonesJson, run.executionMode ?? 'deterministic', run.runKind ?? 'native', run.coordinationKey ?? null)
   }
 
   async markProvisioned(runId: string): Promise<boolean> {

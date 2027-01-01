@@ -9,11 +9,27 @@ import { privateEvidenceEnabled, evidenceAccessDenied } from '../../../src/serve
 export async function GET(request: NextRequest) {
   const denied = await evidenceAccessDenied(request)
   if (denied) return denied
-  const state = await engine.getState()
+  const searchParams = request.nextUrl?.searchParams ?? new URL(request.url).searchParams
+  const hasRunParam = searchParams.has('run')
+  const requestedRunId = searchParams.get('run')
+  if (hasRunParam && (!requestedRunId || requestedRunId.trim().length === 0 || requestedRunId.length > 128)) {
+    return NextResponse.json({ ok: false, error: 'INVALID_RUN_ID' }, { status: 400 })
+  }
+  const state = hasRunParam ? await engine.getState(requestedRunId!) : await engine.getState()
+  if (!state) {
+    return NextResponse.json({ ok: false, error: 'RUN_NOT_FOUND' }, { status: 404 })
+  }
   // Health surface: a configured-but-failed dispatcher startup (SDK missing)
   // is visible here, not silent (review P2). Pretty-printed so a judge
   // curling the watch surface can read the same state the page renders.
-  const payload = { ...state, privateLocal: privateEvidenceEnabled(), authenticated: await requireOperator(request), agentDispatchError: agentDispatcherError()?.message ?? null, bridgeDispatchError: engine.bridgeDispatchError ?? null }
+  const payload = {
+    ...state,
+    privateLocal: privateEvidenceEnabled(),
+    multiCardBridge: engine.multiCardBridge,
+    authenticated: await requireOperator(request),
+    agentDispatchError: agentDispatcherError()?.message ?? null,
+    bridgeDispatchError: engine.bridgeDispatchError ?? null,
+  }
   return new NextResponse(JSON.stringify(payload, null, 2), {
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   })

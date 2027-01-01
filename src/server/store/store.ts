@@ -81,8 +81,15 @@ export type NewRun = {
   /** 'native' (default) | 'bridge' — selects the intake path; a bridge run's
    * decision request comes from the persisted envelope, never the fixture. */
   runKind?: 'native' | 'bridge'
+  /** Optional deterministic coordination key for bridge deduplication:
+   * sha256(JSON.stringify([documentId, questionId, revision])). */
+  coordinationKey?: string | null
   milestonesJson: string
 }
+
+export type EnqueueBridgeRunResult =
+  | { ok: true, run: RunRow }
+  | { ok: false, error: 'ACTIVE_RUN_EXISTS' | 'DUPLICATE_BRIDGE_CARD' | 'BRIDGE_QUEUE_FULL' }
 
 export type StoredArtifact = {
   runId: string
@@ -107,6 +114,12 @@ export interface RunStore {
    * transaction seam cannot guarantee its callback's statements execute on
    * the same connection (review finding). */
   ensureActiveRun(tenantId: string, candidate: NewRun): Promise<RunRow>
+  /** Multi-card bridge intake: atomically checks native exclusivity, duplicate
+   * coordination key, and bounded queue capacity before inserting a new
+   * provisioning bridge run. */
+  enqueueBridgeRun(tenantId: string, candidate: NewRun, coordinationKey: string, maxActive: number): Promise<EnqueueBridgeRunResult>
+  /** Non-archived runs for this tenant in deterministic queue order. */
+  listActiveRuns(tenantId: string): Promise<RunRow[]>
   getCurrentRun(tenantId: string): Promise<RunRow | undefined>
   insertRun(run: NewRun): Promise<void>
   /** Compare-and-swap phase transition: applies only when the run is still

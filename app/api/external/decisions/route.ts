@@ -14,6 +14,12 @@ import { parseDecisionRequest } from '../../../../src/bridge/schemas'
  * The envelope is validated strictly (additionalProperties: false — it
  * structurally cannot carry an actor). Actor attribution happens later, at
  * decision time, from the operator session channel. */
+const BRIDGE_INTAKE_CONFLICT_ERRORS = new Set([
+  'ACTIVE_RUN_EXISTS',
+  'DUPLICATE_BRIDGE_CARD',
+  'BRIDGE_QUEUE_FULL',
+])
+
 export async function POST(request: NextRequest) {
   const auth = createMachineAuth({ tokenHash: process.env.WD_BRIDGE_TOKEN_HASH, principal: BRIDGE_PRINCIPAL }).authorize(request)
   if (!auth.ok) {
@@ -27,5 +33,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: false, error: 'ENVELOPE_INVALID', details: parsed.errors }, { status: 400 })
   }
   const result = await engine.startBridgeRun(parsed.envelope, auth.principal)
-  return NextResponse.json(result, { status: result.ok ? 201 : result.error === 'ACTIVE_RUN_EXISTS' ? 409 : 400 })
+  return NextResponse.json(result, {
+    status: result.ok ? 201 : BRIDGE_INTAKE_CONFLICT_ERRORS.has(result.error) ? 409 : 400,
+  })
 }

@@ -20,7 +20,7 @@
  * timeline in write order, as SQLite's ORDER BY rowid does). */
 import type { Pool, PoolClient } from 'pg'
 import { createPostgresPool, withPostgresTransaction } from './pg-pool'
-import type { RunStore, RunRow, NewRun, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
+import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 /** Connection config: an explicit connectionString wins; otherwise the
  * WD_PG_URL / DATABASE_URL environment is used ONLY when the caller passed
@@ -102,6 +102,7 @@ export class PostgresRunStore implements RunStore {
           replay_json TEXT,
           milestones_json TEXT,
           run_kind TEXT NOT NULL DEFAULT 'native',
+          coordination_key TEXT,
           archived INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS artifacts (
@@ -136,6 +137,7 @@ export class PostgresRunStore implements RunStore {
         ALTER TABLE outbox_ops ADD COLUMN IF NOT EXISTS claim_owner TEXT;
         ALTER TABLE outbox_ops ADD COLUMN IF NOT EXISTS claimed_at TEXT;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS archived INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS coordination_key TEXT;
         ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default';
         -- Insertion order for pre-identity tables: backfills existing rows.
         ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS seq BIGINT GENERATED ALWAYS AS IDENTITY;
@@ -151,6 +153,45 @@ export class PostgresRunStore implements RunStore {
     return withPostgresTransaction(this.pool, body)
   }
 
+  async supersedeBridgeRun(tenantId: string, priorId: string, candidate: NewRun, artifacts: StoredArtifact[]): Promise<string> {
+    return this.withTx(async client => {
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [LOCK_ENSURE_ACTIVE, tenantId])
+      const existing = await client.query('SELECT id FROM runs WHERE id = $1 AND tenant_id = $2', [candidate.id, tenantId])
+      if (existing.rows[0]) return (existing.rows[0] as { id: string }).id
+      const priorRes = await client.query(
+        'SELECT id, run_kind FROM runs WHERE id = $1 AND archived = 0 AND tenant_id = $2',
+        [priorId, tenantId],
+      )
+      const prior = priorRes.rows[0] as { id: string, run_kind: string } | undefined
+      if (!prior || prior.run_kind !== 'bridge') throw new Error('RUN_CHANGED')
+      const opsRes = await client.query('SELECT status FROM outbox_ops WHERE run_id = $1', [priorId])
+      const ops = opsRes.rows as { status: string }[]
+      if (ops.length !== 1 || ops[0].status !== 'confirmed') throw new Error('PRIOR_DELIVERY_UNCONFIRMED')
+      if (candidate.tenantId !== tenantId || artifacts.some(a => a.tenantId !== tenantId || a.runId !== candidate.id)) {
+        throw new Error('CYCLE_SCOPE_MISMATCH')
+      }
+      if (candidate.coordinationKey) {
+        const duplicate = await client.query(
+          "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind = 'bridge' AND id != $2 AND coordination_key = $3 LIMIT 1",
+          [tenantId, priorId, candidate.coordinationKey],
+        )
+        if (duplicate.rowCount) throw new Error('DUPLICATE_BRIDGE_CARD')
+      }
+      await client.query('UPDATE runs SET archived = 1 WHERE id = $1 AND tenant_id = $2', [priorId, tenantId])
+      await client.query(
+        "INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, run_kind, coordination_key) VALUES ($1, 'decision_required', $2, NULL, $3, $4, $5, 'bridge', $6)",
+        [candidate.id, tenantId, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.coordinationKey ?? null],
+      )
+      for (const a of artifacts) {
+        await client.query(
+          'INSERT INTO artifacts (run_id, tenant_id, name, kind, valid, json) VALUES ($1, $2, $3, $4, $5, $6)',
+          [a.runId, a.tenantId, a.name, a.kind, a.valid ? 1 : 0, a.json],
+        )
+      }
+      return candidate.id
+    })
+  }
+
   async ensureActiveRun(tenantId: string, candidate: NewRun): Promise<RunRow> {
     return this.withTx(async client => {
       // One-active-run enforced inside the transaction: the tenant-scoped
@@ -164,11 +205,58 @@ export class PostgresRunStore implements RunStore {
       const active = existing.rows[0] as RunRow | undefined
       if (active && active.state !== 'completed') return active
       await client.query(
-        'INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-        [candidate.id, 'provisioning', candidate.tenantId, candidate.invocationA, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.executionMode ?? 'deterministic', candidate.runKind ?? 'native'],
+        'INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind, coordination_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+        [candidate.id, 'provisioning', candidate.tenantId, candidate.invocationA, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.executionMode ?? 'deterministic', candidate.runKind ?? 'native', candidate.coordinationKey ?? null],
       )
       return { id: candidate.id, state: 'provisioning', phase_changed_at: candidate.phaseChangedAt, execution_mode: candidate.executionMode ?? 'deterministic', run_kind: candidate.runKind ?? 'native' }
     })
+  }
+
+  async enqueueBridgeRun(tenantId: string, candidate: NewRun, coordinationKey: string, maxActive: number): Promise<EnqueueBridgeRunResult> {
+    if (candidate.tenantId !== tenantId) throw new Error('TENANT_SCOPE_MISMATCH')
+    const cap = Number.isFinite(maxActive) ? Math.max(0, Math.trunc(maxActive)) : 0
+    return this.withTx(async client => {
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [LOCK_ENSURE_ACTIVE, tenantId])
+      const nativeActive = await client.query(
+        "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind != 'bridge' LIMIT 1",
+        [tenantId],
+      )
+      if (nativeActive.rowCount) return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
+      const duplicate = await client.query(
+        "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind = 'bridge' AND coordination_key = $2 LIMIT 1",
+        [tenantId, coordinationKey],
+      )
+      if (duplicate.rowCount) return { ok: false, error: 'DUPLICATE_BRIDGE_CARD' }
+      const countRes = await client.query(
+        "SELECT COUNT(*)::int AS n FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind = 'bridge'",
+        [tenantId],
+      )
+      if (Number((countRes.rows[0] as { n: number } | undefined)?.n ?? 0) >= cap) {
+        return { ok: false, error: 'BRIDGE_QUEUE_FULL' }
+      }
+      await client.query(
+        "INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind, coordination_key) VALUES ($1, 'provisioning', $2, NULL, $3, $4, $5, $6, 'bridge', $7)",
+        [candidate.id, tenantId, candidate.startedAt, candidate.phaseChangedAt, candidate.milestonesJson, candidate.executionMode ?? 'deterministic', coordinationKey],
+      )
+      return {
+        ok: true,
+        run: {
+          id: candidate.id,
+          state: 'provisioning',
+          phase_changed_at: candidate.phaseChangedAt,
+          execution_mode: candidate.executionMode ?? 'deterministic',
+          run_kind: 'bridge',
+        },
+      }
+    })
+  }
+
+  async listActiveRuns(tenantId: string): Promise<RunRow[]> {
+    const result = await this.pool.query(
+      'SELECT id, state, phase_changed_at, execution_mode, run_kind FROM runs WHERE archived = 0 AND tenant_id = $1 ORDER BY started_at ASC, id ASC',
+      [tenantId],
+    )
+    return result.rows as RunRow[]
   }
 
   async acquireDecisionIntent(runId: string, invocationB: string, decisionJson: string, outboxOp?: NewOutboxOp): Promise<DecisionIntentRow> {
@@ -268,8 +356,8 @@ export class PostgresRunStore implements RunStore {
 
   async insertRun(run: NewRun): Promise<void> {
     await this.pool.query(
-      'INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-      [run.id, 'provisioning', run.tenantId, run.invocationA, run.startedAt, run.phaseChangedAt, run.milestonesJson, run.executionMode ?? 'deterministic', run.runKind ?? 'native'],
+      'INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, execution_mode, run_kind, coordination_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+      [run.id, 'provisioning', run.tenantId, run.invocationA, run.startedAt, run.phaseChangedAt, run.milestonesJson, run.executionMode ?? 'deterministic', run.runKind ?? 'native', run.coordinationKey ?? null],
     )
   }
 

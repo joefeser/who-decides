@@ -16,8 +16,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const denied = await evidenceAccessDenied(request)
   if (denied) return denied
   const { name } = await params
-  const expectedRun = request.nextUrl.searchParams.get('run')
-  const artifact = await engine.getArtifact(name)
+  const searchParams = request.nextUrl?.searchParams ?? new URL(request.url).searchParams
+  const expectedRun = searchParams.get('run')
+  const artifact = await engine.getArtifact(name, expectedRun !== null && expectedRun !== '' ? expectedRun : undefined)
   if (artifact === undefined) {
     return NextResponse.json({ ok: false, error: 'ARTIFACT_NOT_FOUND' }, { status: 404 })
   }

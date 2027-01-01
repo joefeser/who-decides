@@ -120,3 +120,19 @@ See [the bounded network audit](private-local-network-audit.md) for the GitHub a
 ## December 3 closeout
 
 [Local setup acceptance](local-setup-acceptance.md) and its sanitized receipt supersede the remaining-check status above. Native socket/DNS observation, workspace denial checks and a real native COMMIT crash proof are complete for the bounded local profile. Browser infrastructure probes remain explicitly reported as blocked; no universal zero-attempt claim is made. The full paired recovery proof passes on the final implementation heads. Migration remains separate.
+
+## Multi-card review sessions (`WD_BRIDGE_MULTI_CARD=1`)
+
+By default, Who-Decides enforces one active run per tenant (`ACTIVE_RUN_EXISTS` HTTP `409` on a second bridge intake). For multi-decision operator workflows (such as reviewing 4–5 AppSignoff or modernization decision cards in one pass), opt into a single-link, single-passcode review session:
+
+- Set `WD_BRIDGE_MULTI_CARD=1` (or `true`) on the Who-Decides server so one server on one loopback port with one `wd_operator_session` cookie can hold multiple active bridge cards concurrently.
+- Optional cap: `WD_BRIDGE_MAX_ACTIVE_CARDS` defaults to `50` and is clamped to `1..200`. Exceeding the cap returns HTTP `409` (`BRIDGE_QUEUE_FULL`).
+- Atomic deduplication: bridge cards are keyed by `sha256(JSON.stringify([documentId, questionId, revision]))`. Re-submitting an active card with the exact same coordination tuple returns HTTP `409` (`DUPLICATE_BRIDGE_CARD`).
+- Native exclusivity is unchanged: a native fixture or AgentCore run cannot coexist with active bridge cards (`ACTIVE_RUN_EXISTS` / `BRIDGE_RUN_ACTIVE`).
+- Per-card targeting & safety:
+  - `GET /api/state?run=<runId>` inspects a specific active card (returning `404 RUN_NOT_FOUND` for unknown or archived IDs); omitting `?run=` selects the first `decision_required` card in queue order and returns `sessionCards` for the full queue.
+  - `GET /api/artifacts/<name>?run=<runId>` scopes artifact reads to that active card and preserves `409 RUN_CHANGED` for stale/archived run IDs.
+  - `POST /api/decision` targets `body.runId` (and `ConsoleEngine.submitDecision` fails closed with `RUN_ID_REQUIRED` whenever `expectedRunId` is omitted with more than one active card).
+  - Reopening one confirmed card (`POST /api/bridge/reconcile`) archives only that card and inserts its reopened successor without touching sibling active cards.
+  - `DELETE /api/state` (reset) continues to fail closed with `BRIDGE_OPS_UNRESOLVED` if any active card still has an unresolved outbox operation.
+- Console UX: when `sessionCards.length > 1`, the console renders a dual-theme **Review session** card switcher with deep-linkable `?run=<runId>` URLs, per-card delivery status pills, and a **Next pending card →** button (never auto-selecting or auto-submitting an option).
