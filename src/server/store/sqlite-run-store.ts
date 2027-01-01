@@ -16,6 +16,7 @@
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
+import { coordinationKeyFromEnvelopeJson } from './store'
 import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 const WAL_RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4))
@@ -95,6 +96,51 @@ export class SqliteRunStore implements RunStore {
     try { this.db.exec("ALTER TABLE artifacts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'") } catch { /* column exists */ }
     try { this.db.exec('ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0') } catch { /* column exists */ }
     try { this.db.exec('ALTER TABLE runs ADD COLUMN coordination_key TEXT') } catch { /* column exists */ }
+    // Backfill coordination_key on pre-upgrade unarchived bridge rows from their
+    // persisted decision-request artifacts so multi-card deduplication covers
+    // cards created before this column existed.
+    this.db.transaction(() => this.backfillLegacyBridgeCoordinationKeys()).immediate()
+  }
+
+  /** Synchronously backfills coordination_key for unarchived bridge rows whose
+   * key is NULL (pre-upgrade rows or rows written by an older process). Returns
+   * the number of unarchived bridge rows in scope whose key still could not be
+   * derived (missing/malformed decision-request artifact). Must only be called
+   * synchronously (inside initialize() or an open BEGIN IMMEDIATE block). */
+  private backfillLegacyBridgeCoordinationKeys(tenantId?: string, excludeRunId?: string): number {
+    const legacyRows = (tenantId === undefined
+      ? this.db.prepare(`
+          SELECT r.id, a.json
+          FROM runs r
+          LEFT JOIN artifacts a ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.name = 'decision-request'
+          WHERE r.archived = 0 AND r.run_kind = 'bridge' AND r.coordination_key IS NULL
+        `).all()
+      : excludeRunId === undefined
+        ? this.db.prepare(`
+            SELECT r.id, a.json
+            FROM runs r
+            LEFT JOIN artifacts a ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.name = 'decision-request'
+            WHERE r.archived = 0 AND r.tenant_id = ? AND r.run_kind = 'bridge' AND r.coordination_key IS NULL
+          `).all(tenantId)
+        : this.db.prepare(`
+            SELECT r.id, a.json
+            FROM runs r
+            LEFT JOIN artifacts a ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.name = 'decision-request'
+            WHERE r.archived = 0 AND r.tenant_id = ? AND r.run_kind = 'bridge' AND r.id != ? AND r.coordination_key IS NULL
+          `).all(tenantId, excludeRunId)
+    ) as Array<{ id: string, json: string | null }>
+
+    let unkeyedCount = 0
+    const updateStmt = this.db.prepare('UPDATE runs SET coordination_key = ? WHERE id = ? AND coordination_key IS NULL')
+    for (const row of legacyRows) {
+      const key = coordinationKeyFromEnvelopeJson(row.json)
+      if (key) {
+        updateStmt.run(key, row.id)
+      } else {
+        unkeyedCount += 1
+      }
+    }
+    return unkeyedCount
   }
 
   async supersedeBridgeRun(tenantId: string, priorId: string, candidate: NewRun, artifacts: StoredArtifact[]): Promise<string> {
@@ -107,6 +153,8 @@ export class SqliteRunStore implements RunStore {
       if (ops.length !== 1 || ops[0].status !== 'confirmed') throw new Error('PRIOR_DELIVERY_UNCONFIRMED')
       if (candidate.tenantId !== tenantId || artifacts.some(a => a.tenantId !== tenantId || a.runId !== candidate.id)) throw new Error('CYCLE_SCOPE_MISMATCH')
       if (candidate.coordinationKey) {
+        const unkeyed = this.backfillLegacyBridgeCoordinationKeys(tenantId, priorId)
+        if (unkeyed > 0) throw new Error('ACTIVE_RUN_EXISTS')
         const duplicate = this.db
           .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind = 'bridge' AND id != ? AND coordination_key = ? LIMIT 1")
           .get(tenantId, priorId, candidate.coordinationKey)
@@ -153,6 +201,14 @@ export class SqliteRunStore implements RunStore {
         .prepare("SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = ? AND run_kind != 'bridge' LIMIT 1")
         .get(tenantId)
       if (nativeActive) {
+        this.db.exec('COMMIT')
+        return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
+      }
+      // Backfill any legacy NULL-key bridge rows before deduplication; if a
+      // legacy unarchived bridge row lacks a parseable decision-request
+      // artifact, fail closed instead of admitting a potentially duplicate card.
+      const unkeyedLegacy = this.backfillLegacyBridgeCoordinationKeys(tenantId)
+      if (unkeyedLegacy > 0) {
         this.db.exec('COMMIT')
         return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
       }

@@ -8,6 +8,30 @@
  * be async from day one or the Postgres adapter would force an engine
  * rewrite. The sync-bridge cost is irrelevant at demo scale. */
 
+import { createHash } from 'node:crypto'
+
+export function bridgeCoordinationKey(coordination: { documentId: string, questionId: string, revision: number }): string {
+  return createHash('sha256')
+    .update(JSON.stringify([coordination.documentId, coordination.questionId, coordination.revision]))
+    .digest('hex')
+}
+
+export function coordinationKeyFromEnvelopeJson(json: string | null | undefined): string | null {
+  if (typeof json !== 'string' || json.length === 0) return null
+  try {
+    const parsed = JSON.parse(json) as { coordination?: { documentId?: unknown, questionId?: unknown, revision?: unknown } }
+    const c = parsed?.coordination
+    if (typeof c?.documentId === 'string' && c.documentId.length > 0
+      && typeof c?.questionId === 'string' && c.questionId.length > 0
+      && typeof c?.revision === 'number' && Number.isSafeInteger(c.revision) && c.revision >= 0) {
+      return bridgeCoordinationKey({ documentId: c.documentId, questionId: c.questionId, revision: c.revision })
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 export type RunRow = {
   id: string
   state: string

@@ -26,7 +26,9 @@ import type { BridgeArtifactKind, DecisionRequestCoordination, DecisionRequestEn
 import { Outbox, buildAnswerOp } from './outbox'
 import type { OutboxDispatcher, OutboxOpOutcome } from './outbox'
 import { chopinTransportFromEnv } from './chopin-transport'
+import { bridgeCoordinationKey } from './store/store'
 import type { RunStore, RunRow, NewOutboxOp, OutboxOpRow } from './store/store'
+export { bridgeCoordinationKey }
 import { createDefaultRunStore, createDefaultReceiptStore } from './store/factory'
 import type { ReceiptStore } from './store/sqlite-receipt-store'
 
@@ -99,12 +101,6 @@ export type ConsoleState = {
   sessionCards: ReviewCardSummary[]
   heading: string
   subheading: string
-}
-
-export function bridgeCoordinationKey(coordination: DecisionRequestCoordination): string {
-  return createHash('sha256')
-    .update(JSON.stringify([coordination.documentId, coordination.questionId, coordination.revision]))
-    .digest('hex')
 }
 
 function parseMultiCardBridgeEnv(env: NodeJS.ProcessEnv = process.env): boolean {

@@ -428,6 +428,27 @@ if (WD_TEST_PG_URL) {
       const after = await store.listActiveRuns(tenant)
       assert.deepEqual(after.map(r => r.id).sort(), [c2.id, reopened.id].sort())
       assert.equal(Number((await store.getRunRow(c1.id))?.archived), 1)
+
+      // Legacy NULL-key bridge row is backfilled from its persisted decision-request artifact before duplicate check.
+      const legacyTenant = randomUUID()
+      const legacy = { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: null }
+      await store.insertRun(legacy)
+      const legacyEnv = {
+        schema: 'who-decides.decision-request.v0',
+        sourceSystem: 'chopin',
+        question: 'Legacy?',
+        options: [{ id: 'approve' }, { id: 'defer' }],
+        coordination: { documentId: 'doc-legacy', questionId: 'q-legacy', revision: 4 },
+        contextRefs: ['chopin:doc:doc-legacy'],
+        digests: [{ algorithm: 'sha256', value: 'a'.repeat(64) }],
+      }
+      await store.storeArtifact({ runId: legacy.id, tenantId: legacyTenant, name: 'decision-request', kind: 'decision-request', valid: true, json: JSON.stringify(legacyEnv) })
+      const { bridgeCoordinationKey } = await import('./store')
+      const legacyKey = bridgeCoordinationKey(legacyEnv.coordination)
+      assert.deepEqual(
+        await store.enqueueBridgeRun(legacyTenant, { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null }, legacyKey, 5),
+        { ok: false, error: 'DUPLICATE_BRIDGE_CARD' },
+      )
     } finally {
       await store.close()
     }

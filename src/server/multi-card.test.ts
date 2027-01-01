@@ -229,6 +229,95 @@ test('multi-card intake refuses bridge cards when a native run is active and cla
   }
 })
 
+test('legacy unarchived bridge rows with NULL coordination_key are backfilled and deduplicated on upgrade', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'wd-multi-card-legacy-'))
+  const legacyEnv = cardEnvelope(1)
+  const legacyRunId = 'run-legacy-pre-upgrade'
+  const now = new Date().toISOString()
+
+  // Seed a pre-upgrade SQLite database with an unarchived bridge card that has
+  // no coordination_key column yet (simulating an upgrade to WD_BRIDGE_MULTI_CARD=1).
+  const db = new Database(path.join(dir, 'state.db'))
+  try {
+    db.exec(`
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        invocation_a TEXT,
+        invocation_b TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        phase_changed_at TEXT NOT NULL,
+        decision_json TEXT,
+        receipt_json TEXT,
+        effect_json TEXT,
+        replay_json TEXT,
+        milestones_json TEXT,
+        run_kind TEXT NOT NULL DEFAULT 'native',
+        archived INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE artifacts (
+        run_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        valid INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (run_id, name)
+      );
+    `)
+    db.prepare("INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, run_kind, archived) VALUES (?, 'decision_required', 'legacy-tenant', NULL, ?, ?, '[]', 'bridge', 0)")
+      .run(legacyRunId, now, now)
+    db.prepare("INSERT INTO artifacts (run_id, tenant_id, name, kind, valid, json) VALUES (?, 'legacy-tenant', 'decision-request', 'decision-request', 1, ?)")
+      .run(legacyRunId, JSON.stringify(legacyEnv))
+  } finally {
+    db.close()
+  }
+
+  const engine = new ConsoleEngine('legacy-tenant', {
+    runs: new SqliteRunStore(dir),
+    receipts: new SqliteReceiptStore(path.join(dir, 'consumption.db')),
+    multiCardBridge: true,
+  })
+  try {
+    // Resubmitting the same (documentId, questionId, revision) MUST be rejected as DUPLICATE_BRIDGE_CARD.
+    const dup = await engine.startBridgeRun(legacyEnv, PRINCIPAL)
+    assert.deepEqual(dup, { ok: false, error: 'DUPLICATE_BRIDGE_CARD' })
+
+    // A distinct card queues cleanly alongside the upgraded legacy card.
+    const second = await engine.startBridgeRun(cardEnvelope(2), PRINCIPAL)
+    assert.equal(second.ok, true)
+    assert.equal((await engine.getState()).sessionCards.length, 2)
+
+    // Even if a NULL-key legacy row appears AFTER initialize() (e.g. mixed-version writer),
+    // enqueueBridgeRun backfills in-transaction and refuses duplicates.
+    const runtimeLegacyId = 'run-legacy-runtime'
+    const db2 = new Database(path.join(dir, 'state.db'))
+    try {
+      db2.prepare("INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, run_kind, coordination_key, archived) VALUES (?, 'decision_required', 'legacy-tenant', NULL, ?, ?, '[]', 'bridge', NULL, 0)")
+        .run(runtimeLegacyId, now, now)
+      db2.prepare("INSERT INTO artifacts (run_id, tenant_id, name, kind, valid, json) VALUES (?, 'legacy-tenant', 'decision-request', 'decision-request', 1, ?)")
+        .run(runtimeLegacyId, JSON.stringify(cardEnvelope(3)))
+    } finally {
+      db2.close()
+    }
+    assert.deepEqual(await engine.startBridgeRun(cardEnvelope(3), PRINCIPAL), { ok: false, error: 'DUPLICATE_BRIDGE_CARD' })
+
+    // An unkeyed legacy bridge row without a parseable decision-request artifact fails closed.
+    const db3 = new Database(path.join(dir, 'state.db'))
+    try {
+      db3.prepare("INSERT INTO runs (id, state, tenant_id, invocation_a, started_at, phase_changed_at, milestones_json, run_kind, coordination_key, archived) VALUES ('run-unkeyed-corrupt', 'decision_required', 'legacy-tenant', NULL, ?, ?, '[]', 'bridge', NULL, 0)")
+        .run(now, now)
+    } finally {
+      db3.close()
+    }
+    assert.deepEqual(await engine.startBridgeRun(cardEnvelope(4), PRINCIPAL), { ok: false, error: 'ACTIVE_RUN_EXISTS' })
+  } finally {
+    await cleanup(dir, engine)
+  }
+})
+
 test('out-of-order decisions require expectedRunId, keep per-card idempotency/isolation, and advance default selection', async () => {
   const calls: unknown[] = []
   const { engine, dir } = freshEngine({

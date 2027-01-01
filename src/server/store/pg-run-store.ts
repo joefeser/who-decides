@@ -20,6 +20,7 @@
  * timeline in write order, as SQLite's ORDER BY rowid does). */
 import type { Pool, PoolClient } from 'pg'
 import { createPostgresPool, withPostgresTransaction } from './pg-pool'
+import { coordinationKeyFromEnvelopeJson } from './store'
 import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 /** Connection config: an explicit connectionString wins; otherwise the
@@ -142,7 +143,48 @@ export class PostgresRunStore implements RunStore {
         -- Insertion order for pre-identity tables: backfills existing rows.
         ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS seq BIGINT GENERATED ALWAYS AS IDENTITY;
       `)
+      await this.backfillLegacyBridgeCoordinationKeys(client)
     })
+  }
+
+  /** Backfills coordination_key for unarchived bridge rows whose key is NULL
+   * (pre-upgrade rows or rows written by an older process). Returns the number
+   * of unarchived bridge rows in scope whose key could not be derived. */
+  private async backfillLegacyBridgeCoordinationKeys(client: PoolClient, tenantId?: string, excludeRunId?: string): Promise<number> {
+    const result = tenantId === undefined
+      ? await client.query(`
+          SELECT r.id, a.json
+          FROM runs r
+          LEFT JOIN artifacts a ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.name = 'decision-request'
+          WHERE r.archived = 0 AND r.run_kind = 'bridge' AND r.coordination_key IS NULL
+        `)
+      : excludeRunId === undefined
+        ? await client.query(`
+            SELECT r.id, a.json
+            FROM runs r
+            LEFT JOIN artifacts a ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.name = 'decision-request'
+            WHERE r.archived = 0 AND r.tenant_id = $1 AND r.run_kind = 'bridge' AND r.coordination_key IS NULL
+          `, [tenantId])
+        : await client.query(`
+            SELECT r.id, a.json
+            FROM runs r
+            LEFT JOIN artifacts a ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.name = 'decision-request'
+            WHERE r.archived = 0 AND r.tenant_id = $1 AND r.run_kind = 'bridge' AND r.id != $2 AND r.coordination_key IS NULL
+          `, [tenantId, excludeRunId])
+
+    let unkeyedCount = 0
+    for (const row of result.rows as Array<{ id: string, json: string | null }>) {
+      const key = coordinationKeyFromEnvelopeJson(row.json)
+      if (key) {
+        await client.query(
+          'UPDATE runs SET coordination_key = $1 WHERE id = $2 AND coordination_key IS NULL',
+          [key, row.id],
+        )
+      } else {
+        unkeyedCount += 1
+      }
+    }
+    return unkeyedCount
   }
 
   /** Run `body` on one client inside a real transaction, rolling back on
@@ -171,6 +213,8 @@ export class PostgresRunStore implements RunStore {
         throw new Error('CYCLE_SCOPE_MISMATCH')
       }
       if (candidate.coordinationKey) {
+        const unkeyed = await this.backfillLegacyBridgeCoordinationKeys(client, tenantId, priorId)
+        if (unkeyed > 0) throw new Error('ACTIVE_RUN_EXISTS')
         const duplicate = await client.query(
           "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind = 'bridge' AND id != $2 AND coordination_key = $3 LIMIT 1",
           [tenantId, priorId, candidate.coordinationKey],
@@ -222,6 +266,8 @@ export class PostgresRunStore implements RunStore {
         [tenantId],
       )
       if (nativeActive.rowCount) return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
+      const unkeyedLegacy = await this.backfillLegacyBridgeCoordinationKeys(client, tenantId)
+      if (unkeyedLegacy > 0) return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
       const duplicate = await client.query(
         "SELECT 1 FROM runs WHERE archived = 0 AND tenant_id = $1 AND run_kind = 'bridge' AND coordination_key = $2 LIMIT 1",
         [tenantId, coordinationKey],
