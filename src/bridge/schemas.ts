@@ -72,19 +72,39 @@ export type BridgeValidationResult =
 
 /** Parse + validate an external decision-request envelope. Strict: any extra
  * property (notably any attempt to carry an actor identity), missing field,
- * or malformed digest is a rejection — the caller never sees a partial
- * envelope. */
+ * duplicate option id, or malformed digest is a rejection — the caller never
+ * sees a partial envelope. */
 export function parseDecisionRequest(value: unknown): BridgeValidationResult {
   const validate = validators.get('decision-request')!
-  if (validate(value)) return { valid: true, envelope: value as DecisionRequestEnvelope }
-  return { valid: false, errors: formatErrors(validate.errors) }
+  if (!validate(value)) return { valid: false, errors: formatErrors(validate.errors) }
+  const envelope = value as DecisionRequestEnvelope
+  const duplicateErrors = duplicateOptionIdErrors(envelope.options)
+  if (duplicateErrors.length > 0) return { valid: false, errors: duplicateErrors }
+  return { valid: true, envelope }
 }
 
 /** Structural validation for the stored bridge record kinds (the same
  * no-free-green-check discipline as the receipt validators in state.ts). */
 export function validateBridgeArtifact(kind: BridgeArtifactKind, artifact: unknown): boolean {
   const validate = validators.get(kind)!
-  return Boolean(validate(artifact))
+  if (!validate(artifact)) return false
+  if (kind === 'decision-request') {
+    return duplicateOptionIdErrors((artifact as DecisionRequestEnvelope).options).length === 0
+  }
+  return true
+}
+
+function duplicateOptionIdErrors(options: DecisionRequestOption[]): string[] {
+  const seen = new Set<string>()
+  const errors: string[] = []
+  for (const [index, option] of options.entries()) {
+    if (seen.has(option.id)) {
+      errors.push(`/options/${index}/id uniqueOptionId: duplicate option id ${JSON.stringify(option.id)}`)
+    } else {
+      seen.add(option.id)
+    }
+  }
+  return errors
 }
 
 function formatErrors(errors: Array<{ instancePath?: string, schemaPath?: string, message?: string }> | null | undefined): string[] {
