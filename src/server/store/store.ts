@@ -8,6 +8,30 @@
  * be async from day one or the Postgres adapter would force an engine
  * rewrite. The sync-bridge cost is irrelevant at demo scale. */
 
+import { createHash } from 'node:crypto'
+
+export function bridgeCoordinationKey(coordination: { documentId: string, questionId: string, revision: number }): string {
+  return createHash('sha256')
+    .update(JSON.stringify([coordination.documentId, coordination.questionId, coordination.revision]))
+    .digest('hex')
+}
+
+export function coordinationKeyFromEnvelopeJson(json: string | null | undefined): string | null {
+  if (typeof json !== 'string' || json.length === 0) return null
+  try {
+    const parsed = JSON.parse(json) as { coordination?: { documentId?: unknown, questionId?: unknown, revision?: unknown } }
+    const c = parsed?.coordination
+    if (typeof c?.documentId === 'string' && c.documentId.length > 0
+      && typeof c?.questionId === 'string' && c.questionId.length > 0
+      && typeof c?.revision === 'number' && Number.isSafeInteger(c.revision) && c.revision >= 0) {
+      return bridgeCoordinationKey({ documentId: c.documentId, questionId: c.questionId, revision: c.revision })
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 export type RunRow = {
   id: string
   state: string
@@ -81,8 +105,15 @@ export type NewRun = {
   /** 'native' (default) | 'bridge' — selects the intake path; a bridge run's
    * decision request comes from the persisted envelope, never the fixture. */
   runKind?: 'native' | 'bridge'
+  /** Optional deterministic coordination key for bridge deduplication:
+   * sha256(JSON.stringify([documentId, questionId, revision])). */
+  coordinationKey?: string | null
   milestonesJson: string
 }
+
+export type EnqueueBridgeRunResult =
+  | { ok: true, run: RunRow }
+  | { ok: false, error: 'ACTIVE_RUN_EXISTS' | 'DUPLICATE_BRIDGE_CARD' | 'BRIDGE_QUEUE_FULL' }
 
 export type StoredArtifact = {
   runId: string
@@ -107,6 +138,15 @@ export interface RunStore {
    * transaction seam cannot guarantee its callback's statements execute on
    * the same connection (review finding). */
   ensureActiveRun(tenantId: string, candidate: NewRun): Promise<RunRow>
+  /** Optional multi-card bridge intake: atomically checks native exclusivity,
+   * duplicate coordination key, and bounded queue capacity before inserting a
+   * new provisioning bridge run. Built-in SQLite and Postgres stores implement
+   * this; optional so external single-run RunStore adapters stay compatible. */
+  enqueueBridgeRun?(tenantId: string, candidate: NewRun, coordinationKey: string, maxActive: number): Promise<EnqueueBridgeRunResult>
+  /** Optional non-archived runs for this tenant in deterministic queue order.
+   * Built-in SQLite and Postgres stores implement this; engine falls back to
+   * getCurrentRun for external single-run RunStore adapters. */
+  listActiveRuns?(tenantId: string): Promise<RunRow[]>
   getCurrentRun(tenantId: string): Promise<RunRow | undefined>
   insertRun(run: NewRun): Promise<void>
   /** Compare-and-swap phase transition: applies only when the run is still

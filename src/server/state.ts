@@ -22,11 +22,13 @@ import { decisionDigest } from '../consumption/store'
 import type { DecisionRecord } from '../consumption/store'
 import { patchScenario } from '../agent-service/fixture'
 import { parseDecisionRequest, validateBridgeArtifact } from '../bridge/schemas'
-import type { BridgeArtifactKind, DecisionRequestEnvelope, BridgeIntakeRecord } from '../bridge/schemas'
+import type { BridgeArtifactKind, DecisionRequestCoordination, DecisionRequestEnvelope, BridgeIntakeRecord } from '../bridge/schemas'
 import { Outbox, buildAnswerOp } from './outbox'
 import type { OutboxDispatcher, OutboxOpOutcome } from './outbox'
 import { chopinTransportFromEnv } from './chopin-transport'
-import type { RunStore, NewOutboxOp } from './store/store'
+import { bridgeCoordinationKey } from './store/store'
+import type { RunStore, RunRow, NewOutboxOp, OutboxOpRow } from './store/store'
+export { bridgeCoordinationKey }
 import { createDefaultRunStore, createDefaultReceiptStore } from './store/factory'
 import type { ReceiptStore } from './store/sqlite-receipt-store'
 
@@ -46,6 +48,18 @@ type StoredDecision = {
   idempotencyKey: string | null
   // Absent on legacy/unauthenticated intents; never infer from a retry.
   channel?: DecisionChannel
+}
+
+export type ReviewCardSummary = {
+  runId: string
+  runKind: 'native' | 'bridge'
+  state: RunState | 'ready'
+  question: string | null
+  sourceSystem: string | null
+  coordination: DecisionRequestCoordination | null
+  decisionChoice: string | null
+  outboxStatus: 'none' | 'pending' | 'dispatched' | 'confirmed' | 'unknown' | 'failed'
+  startedAt: string | null
 }
 
 export type ConsoleState = {
@@ -82,8 +96,33 @@ export type ConsoleState = {
   /** Bridge-run outbound ops (A2): empty for native runs. */
   outbox: Array<{ opKey: string, kind: string, targetSystem: string, status: string, result: unknown, dispatchedAt: string | null, resolvedAt: string | null }>
   artifacts: Array<{ name: string, kind: ArtifactKind | 'consumption-receipt' | 'effect-receipt' | 'agent-dispatch' | 'bridge-record' | BridgeArtifactKind, valid: boolean }>
+  /** Ordered list of active runs in this review session (1 entry in single-run
+   * mode, N entries in opt-in multi-card bridge sessions). */
+  sessionCards: ReviewCardSummary[]
   heading: string
   subheading: string
+}
+
+function parseMultiCardBridgeEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.WD_BRIDGE_MULTI_CARD?.trim().toLowerCase()
+  return raw === '1' || raw === 'true'
+}
+
+function parseMaxActiveBridgeCards(value?: number, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = value ?? (env.WD_BRIDGE_MAX_ACTIVE_CARDS !== undefined && env.WD_BRIDGE_MAX_ACTIVE_CARDS.trim() !== ''
+    ? Number(env.WD_BRIDGE_MAX_ACTIVE_CARDS)
+    : 50)
+  if (!Number.isFinite(raw)) return 50
+  return Math.min(200, Math.max(1, Math.trunc(raw)))
+}
+
+function summarizeOutboxStatus(ops: Pick<OutboxOpRow, 'status'>[]): ReviewCardSummary['outboxStatus'] {
+  if (ops.length === 0) return 'none'
+  if (ops.some(op => op.status === 'failed')) return 'failed'
+  if (ops.some(op => op.status === 'unknown')) return 'unknown'
+  if (ops.some(op => op.status === 'dispatched')) return 'dispatched'
+  if (ops.some(op => op.status === 'pending')) return 'pending'
+  return 'confirmed'
 }
 
 const HEADING: Record<ConsoleState['state'] & string, { heading: string, subheading: string }> = {
@@ -157,6 +196,8 @@ export class ConsoleEngine {
    * explicit dispatchBridgeOps resume (tests, demo wiring, recovery). */
   private readonly bridgeReader?: (documentId: string) => Promise<unknown>
   private readonly bridgeDispatcher: OutboxDispatcher | undefined
+  private readonly multiCardBridgeOption: boolean | undefined
+  private readonly maxActiveBridgeCardsOption: number | undefined
   private readonly ready: Promise<void>
   /** Runs whose live resume dispatch is currently being awaited by THIS
    * process. Reset refuses to archive an in-flight resume even before its
@@ -174,7 +215,18 @@ export class ConsoleEngine {
    * wrong" without exposing token material. */
   readonly bridgeDispatchError: string | undefined
 
-  constructor(tenant: string = process.env.WD_TENANT_ID ?? 'default', stores?: { runs?: RunStore, receipts?: ReceiptStore, bridgeDispatcher?: OutboxDispatcher, bridgeReader?: (documentId: string) => Promise<unknown> }, bridgeDispatchError?: string) {
+  constructor(
+    tenant: string = process.env.WD_TENANT_ID ?? 'default',
+    stores?: {
+      runs?: RunStore
+      receipts?: ReceiptStore
+      bridgeDispatcher?: OutboxDispatcher
+      bridgeReader?: (documentId: string) => Promise<unknown>
+      multiCardBridge?: boolean
+      maxActiveBridgeCards?: number
+    },
+    bridgeDispatchError?: string,
+  ) {
     this.tenant = tenant
     const dir = process.env.WD_CONSOLE_DIR ?? DB_DIR
     // Backend selection (WD_STORE=sqlite|postgres) lives in the factory;
@@ -186,15 +238,34 @@ export class ConsoleEngine {
     this.outbox = new Outbox(this.runs)
     this.bridgeReader = stores?.bridgeReader
     this.bridgeDispatcher = stores?.bridgeDispatcher
+    this.multiCardBridgeOption = stores?.multiCardBridge
+    this.maxActiveBridgeCardsOption = stores?.maxActiveBridgeCards
     this.bridgeDispatchError = bridgeDispatchError
     // The provider seam's initialize() is async (a Postgres adapter must be);
     // the engine bridges that with a ready-promise so constructors stay sync.
     this.ready = this.runs.initialize()
   }
 
+  get multiCardBridge(): boolean {
+    return this.multiCardBridgeOption ?? parseMultiCardBridgeEnv()
+  }
+
+  get maxActiveBridgeCards(): number {
+    return parseMaxActiveBridgeCards(this.maxActiveBridgeCardsOption)
+  }
+
   private async currentRun() {
     await this.ready
     return this.runs.getCurrentRun(this.tenant)
+  }
+
+  private async activeTenantRuns(): Promise<RunRow[]> {
+    await this.ready
+    if (this.runs.listActiveRuns) {
+      return this.runs.listActiveRuns(this.tenant)
+    }
+    const current = await this.runs.getCurrentRun(this.tenant)
+    return current ? [current] : []
   }
 
   async startRun(retried = false, dispatcher?: AgentDispatcher): Promise<{ runId: string }> {
@@ -276,11 +347,19 @@ export class ConsoleEngine {
     const milestones: Milestone[] = [
       { label: 'intake', detail: `decision request from ${env.sourceSystem} · ${env.options.length} options · ${env.digests.length} digests`, at: now },
     ]
-    const active = await this.runs.ensureActiveRun(this.tenant, {
+    const coordinationKey = bridgeCoordinationKey(env.coordination)
+    const candidate = {
       id: runId, tenantId: this.tenant, invocationA: null, startedAt: now, phaseChangedAt: now,
-      milestonesJson: JSON.stringify(milestones), runKind: 'bridge',
-    })
-    if (active.id !== runId) return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
+      milestonesJson: JSON.stringify(milestones), runKind: 'bridge' as const, coordinationKey,
+    }
+    if (this.multiCardBridge) {
+      if (!this.runs.enqueueBridgeRun) throw new Error('MULTI_CARD_STORE_UNSUPPORTED')
+      const enqueued = await this.runs.enqueueBridgeRun(this.tenant, candidate, coordinationKey, this.maxActiveBridgeCards)
+      if (!enqueued.ok) return { ok: false, error: enqueued.error }
+    } else {
+      const active = await this.runs.ensureActiveRun(this.tenant, candidate)
+      if (active.id !== runId) return { ok: false, error: 'ACTIVE_RUN_EXISTS' }
+    }
     try {
       await this.storeArtifact(runId, 'decision-request', 'decision-request', env)
       const requestDigest = `sha256:${createHash('sha256').update(JSON.stringify(env)).digest('hex')}`
@@ -306,7 +385,7 @@ export class ConsoleEngine {
     await this.ready
     if (!this.bridgeReader || !this.runs.supersedeBridgeRun) throw new Error('REOPEN_OBSERVATION_UNAVAILABLE')
     const row = await this.runs.getRunRow(runId)
-    if (!row || row.tenant_id !== this.tenant || row.run_kind !== 'bridge') throw new Error('RUN_CHANGED')
+    if (!row || row.tenant_id !== this.tenant || Number(row.archived) !== 0 || row.run_kind !== 'bridge') throw new Error('RUN_CHANGED')
     const env = await this.bridgeEnvelope(runId)
     const ops = await this.runs.getOutboxOps(runId)
     if (ops.length !== 1 || ops[0].status !== 'confirmed' || !ops[0].result_json) throw new Error('PRIOR_DELIVERY_UNCONFIRMED')
@@ -323,6 +402,7 @@ export class ConsoleEngine {
     if (artifacts.some(a => !a.valid)) throw new Error('REOPEN_EVIDENCE_INVALID')
     await this.runs.supersedeBridgeRun(this.tenant, runId, {
       id, tenantId: this.tenant, invocationA: null, startedAt: now, phaseChangedAt: now, runKind: 'bridge',
+      coordinationKey: bridgeCoordinationKey(observed.envelope.coordination),
       milestonesJson: JSON.stringify([{ label: 'reopened', detail: `Human reopened Chopin card; supersedes ${runId}. Previous choices ${observed.previous.choices.join(", ")} by ${observed.previous.by} at ${observed.previous.at}. Fresh human choice required.`, at: now }]),
     }, artifacts)
     return { ok: true, runId: id }
@@ -486,9 +566,20 @@ export class ConsoleEngine {
    * unauthenticated demo defaults. Engine-level callers (tests, scenario,
    * CLI) omit it and keep the honest demo defaults. */
   async submitDecision(choice: string, rationale: string, idempotencyKey?: string, channel?: DecisionChannel, expectedRunId?: string, dispatcher?: AgentDispatcher): Promise<{ ok: boolean, duplicate?: boolean, error?: string }> {
-    const run = await this.currentRun()
-    if (!run) return { ok: false, error: 'NO_RUN' }
-    if (expectedRunId !== undefined && run.id !== expectedRunId) return { ok: false, error: 'RUN_CHANGED' }
+    const activeRuns = await this.activeTenantRuns()
+    const session = this.sessionRuns(activeRuns)
+    let run: RunRow | undefined
+    if (expectedRunId !== undefined) {
+      const targeted = session.find(r => r.id === expectedRunId)
+      if (!targeted) {
+        return { ok: false, error: session.length > 0 ? 'RUN_CHANGED' : 'NO_RUN' }
+      }
+      run = targeted
+    } else {
+      if (session.length > 1) return { ok: false, error: 'RUN_ID_REQUIRED' }
+      run = session[0]
+      if (!run) return { ok: false, error: 'NO_RUN' }
+    }
     await this.advancePhases(run)
     // Authoritative post-advance state comes from the row, never the local
     // object — a lost CAS race here means the run already moved on.
@@ -949,18 +1040,89 @@ export class ConsoleEngine {
     }
   }
 
+  /** Filters non-archived rows to the current review session so historical
+   * unarchived completed native runs never leak into a subsequent bridge
+   * session or create a spurious multi-card switcher in single-run mode. */
+  private sessionRuns(activeRuns: RunRow[]): RunRow[] {
+    if (activeRuns.length <= 1) return activeRuns
+    const bridgeRuns = activeRuns.filter(r => r.run_kind === 'bridge')
+    if (bridgeRuns.length > 0) {
+      return this.multiCardBridge ? bridgeRuns : [bridgeRuns[bridgeRuns.length - 1]]
+    }
+    return [activeRuns[activeRuns.length - 1]]
+  }
+
+  private selectDefaultRun(activeRuns: RunRow[]): RunRow | undefined {
+    const session = this.sessionRuns(activeRuns)
+    if (session.length === 0) return undefined
+    if (session.length === 1) return session[0]
+    return session.find(r => r.state === 'decision_required') ?? session[0]
+  }
+
+  private async buildSessionCards(activeRuns: RunRow[]): Promise<ReviewCardSummary[]> {
+    const summaries: ReviewCardSummary[] = []
+    for (const active of activeRuns) {
+      const row = await this.runs.getRunRow(active.id)
+      if (!row || Number(row.archived) !== 0) continue
+      const runKind: 'native' | 'bridge' = row.run_kind === 'bridge' ? 'bridge' : 'native'
+      const rawState = row.state ?? active.state
+      const state = (['provisioning', 'starting'].includes(rawState) ? 'running' : rawState) as ConsoleState['state']
+      const storedDecision = row.decision_json ? JSON.parse(row.decision_json) as StoredDecision : null
+      let question: string | null = null
+      let sourceSystem: string | null = null
+      let coordination: DecisionRequestCoordination | null = null
+      let outboxStatus: ReviewCardSummary['outboxStatus'] = 'none'
+      if (runKind === 'bridge') {
+        const rawEnvelope = await this.runs.getArtifactJson(active.id, 'decision-request')
+        if (rawEnvelope !== undefined) {
+          const parsed = parseDecisionRequest(JSON.parse(rawEnvelope))
+          if (parsed.valid) {
+            question = parsed.envelope.question
+            sourceSystem = parsed.envelope.sourceSystem
+            coordination = parsed.envelope.coordination
+          }
+        }
+        outboxStatus = summarizeOutboxStatus(await this.outbox.ops(active.id))
+      } else {
+        question = patchScenario.decision_request.question
+      }
+      summaries.push({
+        runId: active.id,
+        runKind,
+        state,
+        question,
+        sourceSystem,
+        coordination,
+        decisionChoice: storedDecision?.choice ?? null,
+        outboxStatus,
+        startedAt: row.started_at ?? null,
+      })
+    }
+    return summaries
+  }
+
   /** Reset clears the live console without destroying completed audit
    * records — HACP artifacts survive the demo loop (Codex P2). Only THIS
    * tenant's console is cleared; other tenants' runs are untouched. */
-  /** The current run's persisted artifact JSON (watch-mode evidence surface).
+  /** The selected (or current) run's persisted artifact JSON (watch-mode evidence surface).
    * Public by design: artifacts are the receipts the demo claims to show.
-   * Returns the current run's id EVEN WHEN the named artifact is not (yet)
+   * Returns the active run's id EVEN WHEN the named artifact is not (yet)
    * persisted — e.g. a still-running run has no human-decision yet — so
    * callers can distinguish "the run changed" from "evidence missing"
    * and never report absence for a run that is not being served (review). */
-  async getArtifact(name: string): Promise<{ runId: string, json: string | undefined } | undefined> {
-    await this.ready
-    const run = await this.currentRun()
+  async getArtifact(name: string, requestedRunId?: string): Promise<{ runId: string, json: string | undefined } | undefined> {
+    const activeRuns = await this.activeTenantRuns()
+    const session = this.sessionRuns(activeRuns)
+    if (requestedRunId !== undefined) {
+      const targeted = session.find(r => r.id === requestedRunId)
+      if (targeted) {
+        return { runId: targeted.id, json: await this.runs.getArtifactJson(targeted.id, name) }
+      }
+      const current = this.selectDefaultRun(activeRuns)
+      if (!current) return undefined
+      return { runId: current.id, json: undefined }
+    }
+    const run = this.selectDefaultRun(activeRuns)
     if (!run) return undefined
     return { runId: run.id, json: await this.runs.getArtifactJson(run.id, name) }
   }
@@ -1007,8 +1169,18 @@ export class ConsoleEngine {
     })
   }
 
-  async getState(): Promise<ConsoleState> {
-    const run = await this.currentRun()
+  async getState(): Promise<ConsoleState>
+  async getState(requestedRunId: string): Promise<ConsoleState | null>
+  async getState(requestedRunId?: string): Promise<ConsoleState | null>
+  async getState(requestedRunId?: string): Promise<ConsoleState | null> {
+    const activeRuns = await this.activeTenantRuns()
+    const session = this.sessionRuns(activeRuns)
+    if (requestedRunId !== undefined) {
+      const targeted = session.find(r => r.id === requestedRunId)
+      if (!targeted) return null
+      return this.renderRunState(targeted, session)
+    }
+    const run = this.selectDefaultRun(activeRuns)
     if (!run) {
       return {
         schema: 'who-decides.console-state.v1',
@@ -1016,9 +1188,13 @@ export class ConsoleEngine {
         runId: '', runKind: 'native', state: 'ready', invocationA: null, invocationB: null,
         startedAt: null, completedAt: null, milestones: [], decisionRequest: null,
         decision: null, consumption: null, replayProbe: null, effect: null, outbox: [],
-        artifacts: [], ...HEADING.ready,
+        artifacts: [], sessionCards: [], ...HEADING.ready,
       }
     }
+    return this.renderRunState(run, session)
+  }
+
+  private async renderRunState(run: RunRow, activeRuns: RunRow[]): Promise<ConsoleState> {
     await this.advancePhases(run)
     const row = await this.runs.getRunRow(run.id) as Record<string, string | null>
     const runKind: 'native' | 'bridge' = row.run_kind === 'bridge' ? 'bridge' : 'native'
@@ -1030,6 +1206,7 @@ export class ConsoleEngine {
     })) : []
     const artifacts = (await this.runs.listArtifacts(run.id, this.tenant))
       .map(a => ({ name: a.name, kind: a.kind as ArtifactKind, valid: a.valid === 1 }))
+    const sessionCards = await this.buildSessionCards(activeRuns)
     const storedDecision = row.decision_json ? JSON.parse(row.decision_json) as StoredDecision : null
     const decision = storedDecision
       ? { choice: storedDecision.choice, rationale: storedDecision.rationale, decidedAt: storedDecision.decidedAt }
@@ -1073,6 +1250,7 @@ export class ConsoleEngine {
       effect,
       outbox,
       artifacts,
+      sessionCards,
       ...(runKind === 'bridge' ? {
         heading: state === 'decision_required' ? 'Decision required — waiting for you' : outbox.length > 0 && outbox.every(op => op.status === 'confirmed') ? 'Answer delivered to Chopin' : 'Decision delivery pending',
         subheading: state === 'decision_required' ? 'A fresh human choice is required. No answer has been sent for this cycle.' : 'Decision delivery is separate from implementation execution.',

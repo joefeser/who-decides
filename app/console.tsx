@@ -13,6 +13,18 @@ import { ThemeToggle } from './theme-toggle'
 
 type Milestone = { label: string, detail: string, at: string }
 
+type ReviewCardSummary = {
+  runId: string
+  runKind: 'native' | 'bridge'
+  state: 'ready' | 'running' | 'decision_required' | 'resuming' | 'completed' | 'blocked'
+  question: string | null
+  sourceSystem: string | null
+  coordination: { documentId: string, questionId: string, revision: number } | null
+  decisionChoice: string | null
+  outboxStatus: 'none' | 'pending' | 'dispatched' | 'confirmed' | 'unknown' | 'failed'
+  startedAt: string | null
+}
+
 type ConsoleState = {
   schema: string
   runId: string
@@ -38,12 +50,14 @@ type ConsoleState = {
   effect: { effect: string, mode: string, noExternalMutationPerformed: boolean, exactPayload: Record<string, unknown> } | null
   outbox: Array<{ opKey: string, kind: string, targetSystem: string, status: string, result: unknown, dispatchedAt: string | null, resolvedAt: string | null }>
   artifacts: Array<{ name: string, kind: string, valid: boolean }>
+  sessionCards?: ReviewCardSummary[]
   heading: string
   subheading: string
   agentDispatchError: string | null
   executionMode: string
   agent: { ok: boolean, error?: string, result?: { result?: { status?: string } } } | null
   privateLocal?: boolean
+  multiCardBridge?: boolean
   authenticated: boolean
 }
 
@@ -224,6 +238,31 @@ function modeBadge(state: ConsoleState): { label: string, tone: Tone } {
   return { label: 'Deterministic demo · dry-run', tone: 'neutral' }
 }
 
+function cardStatusPill(card: ReviewCardSummary): { label: string, tone: Tone } {
+  if (card.state === 'decision_required') return { label: 'Awaiting decision', tone: 'warning' }
+  if (card.runKind === 'bridge') {
+    if (card.outboxStatus === 'confirmed') return { label: 'Delivered', tone: 'success' }
+    if (card.outboxStatus === 'unknown') return { label: 'Outcome unknown', tone: 'warning' }
+    if (card.outboxStatus === 'failed') return { label: 'Failed', tone: 'danger' }
+    return { label: 'Delivery pending', tone: 'info' }
+  }
+  if (card.state === 'completed') return { label: 'Completed', tone: 'success' }
+  if (card.state === 'blocked') return { label: 'Failed', tone: 'danger' }
+  return { label: card.state, tone: 'neutral' }
+}
+
+function syncRunQueryParam(runId: string | null) {
+  if (typeof window === 'undefined') return
+  const url = new URL(window.location.href)
+  if (runId) url.searchParams.set('run', runId)
+  else url.searchParams.delete('run')
+  const next = `${url.pathname}${url.search}${url.hash}`
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+  if (next !== current) {
+    window.history.replaceState(null, '', next)
+  }
+}
+
 /** HACP artifacts link to the vendored schema in the public repo; the two
  * local execution receipts have no HACP schema and stay unlinked. */
 const SCHEMA_LINKS: Record<string, string> = Object.fromEntries([
@@ -246,27 +285,86 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
    * a same-name request from before a run change — is dead on arrival
    * (review: request-identity, not name-identity). */
   const artifactRequestRef = useRef(0)
+  /** Generation token incremented on explicit card switches / post-mutation
+   * refreshes so stale in-flight background polls never overwrite a newer
+   * card selection or mutation result. Background polls are serialized via
+   * pollInFlightRef instead of incrementing this token, so a slow server
+   * cannot starve updates by invalidating every overlapping poll. */
+  const stateRequestRef = useRef(0)
+  const pollInFlightRef = useRef(false)
+  const selectedRunIdRef = useRef<string | null>(null)
   const choiceRef = useRef<HTMLFieldSetElement>(null)
 
-  const refresh = useCallback(async () => {
-    const response = await fetch('/api/state', { cache: 'no-store' })
-    if (response.status === 401) {
-      // Private deployments require sign-in before returning any run evidence.
-      setState(null)
-      setSignInRequired(true)
-      return
-    }
-    if (response.ok) {
-      setSignInRequired(false)
-      setState(await response.json())
+  const refresh = useCallback(async (explicitRunId?: string | null, options?: { background?: boolean }) => {
+    const isBackground = options?.background === true
+    if (isBackground && pollInFlightRef.current) return
+    if (isBackground) pollInFlightRef.current = true
+    const targetRunId = explicitRunId !== undefined ? explicitRunId : selectedRunIdRef.current
+    const requestToken = isBackground ? stateRequestRef.current : (stateRequestRef.current += 1)
+    const controller = isBackground ? new AbortController() : undefined
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 10_000) : undefined
+    try {
+      const endpoint = targetRunId
+        ? `/api/state?run=${encodeURIComponent(targetRunId)}`
+        : '/api/state'
+      let response = await fetch(endpoint, { cache: 'no-store', signal: controller?.signal })
+      if (stateRequestRef.current !== requestToken) return
+      if (response.status === 401) {
+        // Private deployments require sign-in before returning any run evidence.
+        setState(null)
+        setSignInRequired(true)
+        return
+      }
+      if ((response.status === 404 || response.status === 400) && targetRunId) {
+        // The requested ?run= card is no longer active (e.g., reset or reopened);
+        // clear the stale query parameter and fall back to the default active card.
+        selectedRunIdRef.current = null
+        syncRunQueryParam(null)
+        response = await fetch('/api/state', { cache: 'no-store', signal: controller?.signal })
+        if (stateRequestRef.current !== requestToken) return
+        if (response.status === 401) {
+          setState(null)
+          setSignInRequired(true)
+          return
+        }
+      }
+      if (response.ok) {
+        const next = await response.json() as ConsoleState
+        if (stateRequestRef.current !== requestToken) return
+        setSignInRequired(false)
+        setState(next)
+        if (next.runId) {
+          if ((next.sessionCards?.length ?? 0) > 1 || selectedRunIdRef.current) {
+            selectedRunIdRef.current = next.runId
+            syncRunQueryParam(next.runId)
+          }
+        } else {
+          selectedRunIdRef.current = null
+          syncRunQueryParam(null)
+        }
+      }
+    } catch (err) {
+      if (!isBackground) throw err
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+      if (isBackground) pollInFlightRef.current = false
     }
   }, [])
 
-  useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const initialRun = new URLSearchParams(window.location.search).get('run')
+      if (initialRun && initialRun.trim().length > 0 && initialRun.length <= 128) {
+        selectedRunIdRef.current = initialRun
+      }
+    }
+    void refresh(selectedRunIdRef.current)
+  }, [refresh])
 
   useEffect(() => {
     setChoice('')
     setRationale('')
+    setError(null)
     // Evidence belongs to the run that produced it: never carry an open
     // artifact panel across a run change, and kill any of its in-flight
     // fetches (review: misattribution).
@@ -275,26 +373,46 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
     setArtifactJson(null)
   }, [state?.runId])
 
+  function selectCard(runId: string) {
+    if (submitting || replaying) return
+    selectedRunIdRef.current = runId
+    syncRunQueryParam(runId)
+    setChoice('')
+    setRationale('')
+    setError(null)
+    artifactRequestRef.current += 1
+    setOpenArtifact(null)
+    setArtifactJson(null)
+    void refresh(runId)
+  }
+
   // Watch mode is server-decided. While loading (state === null) the console
   // is conservatively read-only; the sign-in disclosure only renders once a
   // real state response confirms the visitor role.
   const readOnly = !state?.authenticated
 
   // Poll while anything can change under the viewer (RULING M3): operators
-  // poll fast through active transitions; visitors poll slower in EVERY
-  // state — they cannot trigger state changes themselves, and must still
-  // see an operator's run start and advance.
+  // poll fast through active transitions; in multi-card sessions they also
+  // refresh sessionCards gently while viewing decision_required cards;
+  // visitors poll slower in EVERY state — they cannot trigger state changes
+  // themselves, and must still see an operator's run start and advance.
   useEffect(() => {
     if (signInRequired) return
     if (readOnly) {
-      const timer = setInterval(() => { void refresh() }, 2000)
+      const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 2000)
       return () => clearInterval(timer)
     }
     const active = state?.state === 'running' || state?.state === 'resuming'
-    if (!active) return
-    const timer = setInterval(() => { void refresh() }, 800)
+    if (active) {
+      const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 800)
+      return () => clearInterval(timer)
+    }
+    const watchQueue = state?.state === 'decision_required'
+      && (state.multiCardBridge || (state.sessionCards?.length ?? 0) > 1)
+    if (!watchQueue) return
+    const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 2000)
     return () => clearInterval(timer)
-  }, [readOnly, state?.state, refresh, signInRequired])
+  }, [readOnly, state?.state, state?.multiCardBridge, state?.sessionCards?.length, refresh, signInRequired])
 
   useEffect(() => {
     if (state?.state === 'decision_required' && state?.authenticated) choiceRef.current?.focus()
@@ -372,7 +490,17 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
       })
       const body = await response.json()
       if (!response.ok) setError(body.error ?? 'REOPEN_OBSERVATION_FAILED')
-      else {
+      else if (typeof body.runId === 'string' && body.runId.length > 0) {
+        selectedRunIdRef.current = body.runId
+        syncRunQueryParam(body.runId)
+        setChoice('')
+        setRationale('')
+        setError(null)
+        artifactRequestRef.current += 1
+        setOpenArtifact(null)
+        setArtifactJson(null)
+        await refresh(body.runId)
+      } else {
         setChoice('')
         setRationale('')
         await refresh()
@@ -410,9 +538,12 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   async function resetConsole() {
     const response = await fetch('/api/state', { method: 'DELETE' }).catch(() => null)
     if (!response?.ok) { setError(response ? (await response.json()).error : 'RESET_NETWORK_ERROR'); return }
+    selectedRunIdRef.current = null
+    syncRunQueryParam(null)
     setChoice('')
     setRationale('')
-    await refresh()
+    setError(null)
+    await refresh(null)
   }
 
   async function toggleArtifact(name: string) {
@@ -468,6 +599,18 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   const stateRail = state ? STATE_RAIL_COLOR[state.state] : undefined
   const mode = state ? modeBadge(state) : null
   const isPrivateLocal = Boolean(state?.privateLocal ?? initialPrivateLocal)
+  const sessionCards = state?.sessionCards ?? []
+  const isMultiCardSession = sessionCards.length > 1
+  const pendingCards = sessionCards.filter(card => card.state === 'decision_required')
+  const decidedCardCount = sessionCards.length - pendingCards.length
+  const currentCardIndex = state ? sessionCards.findIndex(card => card.runId === state.runId) : -1
+  const nextPendingCard = currentCardIndex >= 0
+    ? (sessionCards.slice(currentCardIndex + 1).find(card => card.state === 'decision_required')
+      ?? sessionCards.slice(0, currentCardIndex).find(card => card.state === 'decision_required'))
+    : pendingCards[0]
+  const liveStateHref = state?.runId && isMultiCardSession
+    ? `/api/state?run=${encodeURIComponent(state.runId)}`
+    : '/api/state'
 
   return (
     <div className="min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)]">
@@ -486,7 +629,7 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
                 Console
               </span>
               <a
-                href="/api/state"
+                href={liveStateHref}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="rounded-md px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
@@ -589,6 +732,75 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
           )
         ) : (
           <>
+            {isMultiCardSession && (
+              <nav
+                aria-label="Review session cards"
+                className="wd-panel rounded-xl px-5 py-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                      Review session
+                    </h2>
+                    <span className="text-xs text-[var(--text-muted)]">
+                      · {decidedCardCount} of {sessionCards.length} decided
+                    </span>
+                  </div>
+                  <StatusPill tone={pendingCards.length > 0 ? 'warning' : 'success'}>
+                    {pendingCards.length > 0
+                      ? `${pendingCards.length} awaiting decision`
+                      : 'All cards decided'}
+                  </StatusPill>
+                </div>
+
+                <ol className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {sessionCards.map((card, index) => {
+                    const isActive = card.runId === state.runId
+                    const pill = cardStatusPill(card)
+                    const labelText = card.question ?? card.runId
+                    return (
+                      <li key={card.runId}>
+                        <button
+                          type="button"
+                          onClick={() => selectCard(card.runId)}
+                          disabled={submitting || replaying}
+                          aria-current={isActive ? 'step' : undefined}
+                          className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-60 ${
+                            isActive
+                              ? 'border-[var(--accent-primary)] bg-[var(--surface-elevated)] ring-1 ring-[var(--accent-primary)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--surface-canvas)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-elevated)]'
+                          }`}
+                        >
+                          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded bg-[var(--surface-panel)] px-1 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                                {index + 1}
+                              </span>
+                              {card.coordination?.questionId && (
+                                <span
+                                  title={card.coordination.questionId}
+                                  className="truncate font-mono text-[11px] text-[var(--text-muted)]"
+                                >
+                                  {card.coordination.questionId}
+                                </span>
+                              )}
+                            </span>
+                            <StatusPill tone={pill.tone}>{pill.label}</StatusPill>
+                          </div>
+                          <span
+                            title={labelText}
+                            className="line-clamp-2 text-xs font-medium leading-snug text-[var(--text-primary)]"
+                          >
+                            {labelText}
+                          </span>
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ol>
+              </nav>
+            )}
+
             {/* Primary state card — neutral 3-step elevation with crisp semantic left rail */}
             <section
               aria-live="polite"
@@ -878,6 +1090,26 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
                           className="wd-btn-secondary rounded-lg px-4 py-2 text-xs font-medium disabled:opacity-40"
                         >
                           {replaying ? 'Checking…' : 'Check reopened card'}
+                        </button>
+                      </div>
+                    )}
+
+                    {isMultiCardSession && nextPendingCard && (
+                      <div className="wd-elevated flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[var(--text-primary)]">
+                            {pendingCards.length} pending {pendingCards.length === 1 ? 'card' : 'cards'} remaining in this review session
+                          </p>
+                          <p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                            Next: {nextPendingCard.question ?? nextPendingCard.runId}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => selectCard(nextPendingCard.runId)}
+                          className="wd-btn-primary shrink-0 rounded-lg px-4 py-2 text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
+                        >
+                          Next pending card →
                         </button>
                       </div>
                     )}

@@ -397,4 +397,60 @@ if (WD_TEST_PG_URL) {
       assert.equal(Number((await store.getRunRow(active.id))!.archived), 0)
     } finally { await store.close() }
   })
+
+  test('multi-card enqueueBridgeRun, listActiveRuns, and supersedeBridgeRun enforce atomicity and sibling isolation', async () => {
+    const store = new PostgresRunStore(pgConfig())
+    const tenant = randomUUID()
+    try {
+      await store.initialize()
+      const c1 = { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-1' }
+      const c2 = { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-2' }
+      const c3 = { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-3' }
+
+      assert.equal((await store.enqueueBridgeRun(tenant, c1, 'key-1', 2)).ok, true)
+      assert.equal((await store.enqueueBridgeRun(tenant, c2, 'key-2', 2)).ok, true)
+      assert.deepEqual(await store.enqueueBridgeRun(tenant, { ...candidate(tenant), runKind: 'bridge' as const, invocationA: null }, 'key-1', 2), { ok: false, error: 'DUPLICATE_BRIDGE_CARD' })
+      assert.deepEqual(await store.enqueueBridgeRun(tenant, c3, 'key-3', 2), { ok: false, error: 'BRIDGE_QUEUE_FULL' })
+
+      const active = await store.listActiveRuns(tenant)
+      assert.deepEqual(active.map(r => r.id), [c1.id, c2.id])
+
+      // Confirm c1 outbox op and supersede ONLY c1; c2 must stay active.
+      const opKey = `wd:${c1.id}:answer`
+      await store.acquireDecisionIntent(c1.id, 'inv-b', '{"choice":"approve"}', { runId: c1.id, opKey, kind: 'answer', targetSystem: 'chopin', payloadJson: '{}' })
+      await store.claimOutboxAttempt(c1.id, opKey, 'owner-a', new Date().toISOString())
+      await store.resolveOutboxOp(c1.id, opKey, 'confirmed', '{"outcome":"confirmed"}', new Date().toISOString(), 'owner-a')
+
+      const reopened = { ...candidate(tenant), id: `run-reopen-${randomUUID()}`, runKind: 'bridge' as const, invocationA: null, coordinationKey: 'key-1-v2' }
+      const nextId = await store.supersedeBridgeRun(tenant, c1.id, reopened, [])
+      assert.equal(nextId, reopened.id)
+
+      const after = await store.listActiveRuns(tenant)
+      assert.deepEqual(after.map(r => r.id).sort(), [c2.id, reopened.id].sort())
+      assert.equal(Number((await store.getRunRow(c1.id))?.archived), 1)
+
+      // Legacy NULL-key bridge row is backfilled from its persisted decision-request artifact before duplicate check.
+      const legacyTenant = randomUUID()
+      const legacy = { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: null }
+      await store.insertRun(legacy)
+      const legacyEnv = {
+        schema: 'who-decides.decision-request.v0',
+        sourceSystem: 'chopin',
+        question: 'Legacy?',
+        options: [{ id: 'approve' }, { id: 'defer' }],
+        coordination: { documentId: 'doc-legacy', questionId: 'q-legacy', revision: 4 },
+        contextRefs: ['chopin:doc:doc-legacy'],
+        digests: [{ algorithm: 'sha256', value: 'a'.repeat(64) }],
+      }
+      await store.storeArtifact({ runId: legacy.id, tenantId: legacyTenant, name: 'decision-request', kind: 'decision-request', valid: true, json: JSON.stringify(legacyEnv) })
+      const { bridgeCoordinationKey } = await import('./store')
+      const legacyKey = bridgeCoordinationKey(legacyEnv.coordination)
+      assert.deepEqual(
+        await store.enqueueBridgeRun(legacyTenant, { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null }, legacyKey, 5),
+        { ok: false, error: 'DUPLICATE_BRIDGE_CARD' },
+      )
+    } finally {
+      await store.close()
+    }
+  })
 }
