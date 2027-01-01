@@ -7,6 +7,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import type { NextRequest } from 'next/server'
 import { POST } from '../../app/api/external/decisions/route'
+import { parseDecisionRequest, validateBridgeArtifact } from './schemas'
+import { reopenedRequest } from '../server/reopened-decision'
 
 const TOKEN = 'bridge-service-token-0123456789abcdef'
 const HASH = createHash('sha256').update(TOKEN).digest('hex')
@@ -99,4 +101,88 @@ test('a valid token cannot push an invalid envelope past the route', async () =>
     if (saved !== undefined) process.env.WD_BRIDGE_TOKEN_HASH = saved
     else delete process.env.WD_BRIDGE_TOKEN_HASH
   }
+})
+
+test('duplicate option IDs are rejected across parseDecisionRequest, validateBridgeArtifact, intake route, and reopened cards', async () => {
+  const distinct = validEnvelope()
+  assert.equal(parseDecisionRequest(distinct).valid, true)
+  assert.equal(validateBridgeArtifact('decision-request', distinct), true)
+
+  const duplicateDifferentLabels = {
+    ...validEnvelope(),
+    options: [
+      { id: 'yes', label: 'Approve' },
+      { id: 'yes', label: 'Reject' },
+    ],
+  }
+  const parsedDiff = parseDecisionRequest(duplicateDifferentLabels)
+  assert.equal(parsedDiff.valid, false)
+  if (!parsedDiff.valid) {
+    assert.match(parsedDiff.errors[0] ?? '', /\/options\/1\/id.*duplicate option id "yes"/)
+  }
+  assert.equal(validateBridgeArtifact('decision-request', duplicateDifferentLabels), false)
+
+  const duplicateNoLabels = {
+    ...validEnvelope(),
+    options: [{ id: 'approve' }, { id: 'approve' }, { id: 'approve' }],
+  }
+  const parsedSame = parseDecisionRequest(duplicateNoLabels)
+  assert.equal(parsedSame.valid, false)
+  if (!parsedSame.valid) {
+    assert.equal(parsedSame.errors.length, 2)
+    assert.match(parsedSame.errors[0] ?? '', /\/options\/1\/id/)
+    assert.match(parsedSame.errors[1] ?? '', /\/options\/2\/id/)
+  }
+  assert.equal(validateBridgeArtifact('decision-request', duplicateNoLabels), false)
+
+  const saved = process.env.WD_BRIDGE_TOKEN_HASH
+  process.env.WD_BRIDGE_TOKEN_HASH = HASH
+  try {
+    const response = await post(duplicateDifferentLabels, `Bearer ${TOKEN}`)
+    assert.equal(response.status, 400)
+    const body = await response.json() as { ok: boolean, error: string, details: string[] }
+    assert.equal(body.ok, false)
+    assert.equal(body.error, 'ENVELOPE_INVALID')
+    assert.ok(body.details.some(d => d.includes('duplicate option id "yes"')))
+  } finally {
+    if (saved !== undefined) process.env.WD_BRIDGE_TOKEN_HASH = saved
+    else delete process.env.WD_BRIDGE_TOKEN_HASH
+  }
+
+  // Reopened upstream cards carrying duplicate option IDs also fail closed via parseDecisionRequest.
+  const committedAt = Math.floor(Date.parse('2026-12-01T12:00:00.000Z') / 1000)
+  const snapshot = {
+    decisions: [{
+      id: 'runtime-floor',
+      status: 'reopened',
+      revision: 8,
+      previous: { choices: ['approve'], by: 'operator', at: '2026-12-01T12:00:00.000Z' },
+      questions: [{
+        id: 'runtime-floor',
+        question: 'Reopened question with duplicate option ids?',
+        options: [
+          { id: 'yes', label: 'Approve' },
+          { id: 'yes', label: 'Reject' },
+        ],
+      }],
+    }],
+  }
+  const confirmed = {
+    outcome: 'confirmed',
+    result: {
+      status: 'answered',
+      decisionId: 'runtime-floor',
+      resolver: 'operator',
+      committedAt,
+      decision: {
+        id: 'runtime-floor',
+        status: 'answered',
+        settled: { optionIds: ['approve'], by: 'operator', at: committedAt },
+      },
+    },
+  }
+  assert.throws(
+    () => reopenedRequest(distinct, snapshot, confirmed, 'run-prior-1'),
+    /REOPENED_REQUEST_INVALID/,
+  )
 })
