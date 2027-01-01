@@ -561,25 +561,18 @@ export class ConsoleEngine {
    * CLI) omit it and keep the honest demo defaults. */
   async submitDecision(choice: string, rationale: string, idempotencyKey?: string, channel?: DecisionChannel, expectedRunId?: string, dispatcher?: AgentDispatcher): Promise<{ ok: boolean, duplicate?: boolean, error?: string }> {
     await this.ready
+    const activeRuns = await this.runs.listActiveRuns(this.tenant)
+    const session = this.sessionRuns(activeRuns)
     let run: RunRow | undefined
     if (expectedRunId !== undefined) {
-      const targeted = await this.runs.getRunRow(expectedRunId)
-      if (!targeted || targeted.tenant_id !== this.tenant || Number(targeted.archived) !== 0) {
-        const current = await this.currentRun()
-        return { ok: false, error: current ? 'RUN_CHANGED' : 'NO_RUN' }
+      const targeted = session.find(r => r.id === expectedRunId)
+      if (!targeted) {
+        return { ok: false, error: session.length > 0 ? 'RUN_CHANGED' : 'NO_RUN' }
       }
-      run = {
-        id: targeted.id!,
-        state: targeted.state!,
-        phase_changed_at: targeted.phase_changed_at!,
-        execution_mode: targeted.execution_mode ?? undefined,
-        run_kind: targeted.run_kind ?? undefined,
-      }
+      run = targeted
     } else {
-      const activeRuns = await this.runs.listActiveRuns(this.tenant)
-      const liveRuns = activeRuns.filter(r => r.state !== 'completed')
-      if (liveRuns.length > 1) return { ok: false, error: 'RUN_ID_REQUIRED' }
-      run = await this.currentRun()
+      if (session.length > 1) return { ok: false, error: 'RUN_ID_REQUIRED' }
+      run = session[0]
       if (!run) return { ok: false, error: 'NO_RUN' }
     }
     await this.advancePhases(run)
@@ -1042,13 +1035,23 @@ export class ConsoleEngine {
     }
   }
 
-  private selectDefaultRun(activeRuns: RunRow[]): RunRow | undefined {
-    if (activeRuns.length === 0) return undefined
-    if (activeRuns.length === 1) return activeRuns[0]
-    if (activeRuns.some(r => r.run_kind === 'bridge')) {
-      return activeRuns.find(r => r.run_kind === 'bridge' && r.state === 'decision_required') ?? activeRuns[0]
+  /** Filters non-archived rows to the current review session so historical
+   * unarchived completed native runs never leak into a subsequent bridge
+   * session or create a spurious multi-card switcher in single-run mode. */
+  private sessionRuns(activeRuns: RunRow[]): RunRow[] {
+    if (activeRuns.length <= 1) return activeRuns
+    const bridgeRuns = activeRuns.filter(r => r.run_kind === 'bridge')
+    if (bridgeRuns.length > 0) {
+      return this.multiCardBridge ? bridgeRuns : [bridgeRuns[bridgeRuns.length - 1]]
     }
-    return activeRuns[activeRuns.length - 1]
+    return [activeRuns[activeRuns.length - 1]]
+  }
+
+  private selectDefaultRun(activeRuns: RunRow[]): RunRow | undefined {
+    const session = this.sessionRuns(activeRuns)
+    if (session.length === 0) return undefined
+    if (session.length === 1) return session[0]
+    return session.find(r => r.state === 'decision_required') ?? session[0]
   }
 
   private async buildSessionCards(activeRuns: RunRow[]): Promise<ReviewCardSummary[]> {
@@ -1104,17 +1107,17 @@ export class ConsoleEngine {
    * and never report absence for a run that is not being served (review). */
   async getArtifact(name: string, requestedRunId?: string): Promise<{ runId: string, json: string | undefined } | undefined> {
     await this.ready
+    const activeRuns = await this.runs.listActiveRuns(this.tenant)
+    const session = this.sessionRuns(activeRuns)
     if (requestedRunId !== undefined) {
-      const row = await this.runs.getRunRow(requestedRunId)
-      if (row && row.tenant_id === this.tenant && Number(row.archived) === 0) {
-        return { runId: row.id!, json: await this.runs.getArtifactJson(row.id!, name) }
+      const targeted = session.find(r => r.id === requestedRunId)
+      if (targeted) {
+        return { runId: targeted.id, json: await this.runs.getArtifactJson(targeted.id, name) }
       }
-      const activeRuns = await this.runs.listActiveRuns(this.tenant)
       const current = this.selectDefaultRun(activeRuns)
       if (!current) return undefined
       return { runId: current.id, json: undefined }
     }
-    const activeRuns = await this.runs.listActiveRuns(this.tenant)
     const run = this.selectDefaultRun(activeRuns)
     if (!run) return undefined
     return { runId: run.id, json: await this.runs.getArtifactJson(run.id, name) }
@@ -1168,10 +1171,11 @@ export class ConsoleEngine {
   async getState(requestedRunId?: string): Promise<ConsoleState | null> {
     await this.ready
     const activeRuns = await this.runs.listActiveRuns(this.tenant)
+    const session = this.sessionRuns(activeRuns)
     if (requestedRunId !== undefined) {
-      const targeted = activeRuns.find(r => r.id === requestedRunId)
+      const targeted = session.find(r => r.id === requestedRunId)
       if (!targeted) return null
-      return this.renderRunState(targeted, activeRuns)
+      return this.renderRunState(targeted, session)
     }
     const run = this.selectDefaultRun(activeRuns)
     if (!run) {
@@ -1184,7 +1188,7 @@ export class ConsoleEngine {
         artifacts: [], sessionCards: [], ...HEADING.ready,
       }
     }
-    return this.renderRunState(run, activeRuns)
+    return this.renderRunState(run, session)
   }
 
   private async renderRunState(run: RunRow, activeRuns: RunRow[]): Promise<ConsoleState> {

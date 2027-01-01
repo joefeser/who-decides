@@ -107,6 +107,59 @@ test('single-run default mode still refuses a second distinct bridge card with A
   }
 })
 
+test('single-run bridge card replacing an unarchived completed native run stays selected after decision', async () => {
+  const saved = process.env.WD_BRIDGE_MULTI_CARD
+  delete process.env.WD_BRIDGE_MULTI_CARD
+  const { engine, dir } = freshEngine({ bridgeDispatcher: confirmingDispatcher() })
+  try {
+    // Complete a native run without resetting/archiving it.
+    const nativeRun = await engine.startRun()
+    const db = new Database(path.join(dir, 'state.db'))
+    try {
+      db.prepare('UPDATE runs SET phase_changed_at = ? WHERE id = ?').run(new Date(Date.now() - 10_000).toISOString(), nativeRun.runId)
+    } finally {
+      db.close()
+    }
+    assert.equal((await engine.submitDecision('defer', 'native complete', 'nat-k1')).ok, true)
+    const db2 = new Database(path.join(dir, 'state.db'))
+    try {
+      db2.prepare('UPDATE runs SET phase_changed_at = ? WHERE id = ?').run(new Date(Date.now() - 10_000).toISOString(), nativeRun.runId)
+    } finally {
+      db2.close()
+    }
+    assert.equal((await engine.getState()).state, 'completed')
+
+    // Start a subsequent bridge run in single-run mode (replaces completed native run).
+    const bridge = await engine.startBridgeRun(cardEnvelope(1), PRINCIPAL)
+    assert.equal(bridge.ok, true)
+    if (!bridge.ok) throw new Error('expected bridge intake')
+    assert.equal((await engine.getState()).runId, bridge.runId)
+    assert.deepEqual((await engine.getState()).sessionCards.map(c => c.runId), [bridge.runId])
+
+    // Decide the bridge card -> unqualified getState() and getArtifact() must stay on the bridge run, never regressing to the completed native run.
+    assert.equal((await engine.submitDecision('approve', 'bridge approved', 'br-k1', CHANNEL)).ok, true)
+    const after = await engine.getState()
+    assert.equal(after.runId, bridge.runId)
+    assert.equal(after.runKind, 'bridge')
+    assert.equal(after.state, 'resuming')
+    assert.equal(after.outbox[0]?.status, 'confirmed')
+    assert.deepEqual(after.sessionCards.map(c => c.runId), [bridge.runId])
+    assert.equal(await engine.getState(nativeRun.runId), null)
+
+    const bridgeArt = await engine.getArtifact('bridge-decision')
+    assert.equal(bridgeArt?.runId, bridge.runId)
+    assert.ok(bridgeArt?.json)
+
+    // Requesting an artifact for the superseded native run falls back to the bridge runId so the route returns 409 RUN_CHANGED.
+    const staleNativeArt = await engine.getArtifact('human-decision', nativeRun.runId)
+    assert.equal(staleNativeArt?.runId, bridge.runId)
+    assert.equal(staleNativeArt?.json, undefined)
+  } finally {
+    if (saved !== undefined) process.env.WD_BRIDGE_MULTI_CARD = saved
+    await cleanup(dir, engine)
+  }
+})
+
 test('multi-card intake queues 5 bridge cards in order, deduplicates coordination keys, and enforces queue bounds & native exclusivity', async () => {
   const { engine, dir } = freshEngine({ multiCardBridge: true, maxActiveBridgeCards: 5 })
   try {

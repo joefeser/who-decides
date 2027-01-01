@@ -285,53 +285,64 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
    * a same-name request from before a run change — is dead on arrival
    * (review: request-identity, not name-identity). */
   const artifactRequestRef = useRef(0)
-  /** Generation token for /api/state fetches so an older poll response can
-   * never overwrite a newly selected card in a multi-card review session. */
+  /** Generation token incremented on explicit card switches / post-mutation
+   * refreshes so stale in-flight background polls never overwrite a newer
+   * card selection or mutation result. Background polls are serialized via
+   * pollInFlightRef instead of incrementing this token, so a slow server
+   * cannot starve updates by invalidating every overlapping poll. */
   const stateRequestRef = useRef(0)
+  const pollInFlightRef = useRef(false)
   const selectedRunIdRef = useRef<string | null>(null)
   const choiceRef = useRef<HTMLFieldSetElement>(null)
 
-  const refresh = useCallback(async (explicitRunId?: string | null) => {
+  const refresh = useCallback(async (explicitRunId?: string | null, options?: { background?: boolean }) => {
+    const isBackground = options?.background === true
+    if (isBackground && pollInFlightRef.current) return
+    if (isBackground) pollInFlightRef.current = true
     const targetRunId = explicitRunId !== undefined ? explicitRunId : selectedRunIdRef.current
-    const requestToken = (stateRequestRef.current += 1)
-    const endpoint = targetRunId
-      ? `/api/state?run=${encodeURIComponent(targetRunId)}`
-      : '/api/state'
-    let response = await fetch(endpoint, { cache: 'no-store' })
-    if (stateRequestRef.current !== requestToken) return
-    if (response.status === 401) {
-      // Private deployments require sign-in before returning any run evidence.
-      setState(null)
-      setSignInRequired(true)
-      return
-    }
-    if ((response.status === 404 || response.status === 400) && targetRunId) {
-      // The requested ?run= card is no longer active (e.g., reset or reopened);
-      // clear the stale query parameter and fall back to the default active card.
-      selectedRunIdRef.current = null
-      syncRunQueryParam(null)
-      response = await fetch('/api/state', { cache: 'no-store' })
+    const requestToken = isBackground ? stateRequestRef.current : (stateRequestRef.current += 1)
+    try {
+      const endpoint = targetRunId
+        ? `/api/state?run=${encodeURIComponent(targetRunId)}`
+        : '/api/state'
+      let response = await fetch(endpoint, { cache: 'no-store' })
       if (stateRequestRef.current !== requestToken) return
       if (response.status === 401) {
+        // Private deployments require sign-in before returning any run evidence.
         setState(null)
         setSignInRequired(true)
         return
       }
-    }
-    if (response.ok) {
-      const next = await response.json() as ConsoleState
-      if (stateRequestRef.current !== requestToken) return
-      setSignInRequired(false)
-      setState(next)
-      if (next.runId) {
-        if ((next.sessionCards?.length ?? 0) > 1 || selectedRunIdRef.current) {
-          selectedRunIdRef.current = next.runId
-          syncRunQueryParam(next.runId)
-        }
-      } else {
+      if ((response.status === 404 || response.status === 400) && targetRunId) {
+        // The requested ?run= card is no longer active (e.g., reset or reopened);
+        // clear the stale query parameter and fall back to the default active card.
         selectedRunIdRef.current = null
         syncRunQueryParam(null)
+        response = await fetch('/api/state', { cache: 'no-store' })
+        if (stateRequestRef.current !== requestToken) return
+        if (response.status === 401) {
+          setState(null)
+          setSignInRequired(true)
+          return
+        }
       }
+      if (response.ok) {
+        const next = await response.json() as ConsoleState
+        if (stateRequestRef.current !== requestToken) return
+        setSignInRequired(false)
+        setState(next)
+        if (next.runId) {
+          if ((next.sessionCards?.length ?? 0) > 1 || selectedRunIdRef.current) {
+            selectedRunIdRef.current = next.runId
+            syncRunQueryParam(next.runId)
+          }
+        } else {
+          selectedRunIdRef.current = null
+          syncRunQueryParam(null)
+        }
+      }
+    } finally {
+      if (isBackground) pollInFlightRef.current = false
     }
   }, [])
 
@@ -382,12 +393,12 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
   useEffect(() => {
     if (signInRequired) return
     if (readOnly) {
-      const timer = setInterval(() => { void refresh() }, 2000)
+      const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 2000)
       return () => clearInterval(timer)
     }
     const active = state?.state === 'running' || state?.state === 'resuming'
     if (!active) return
-    const timer = setInterval(() => { void refresh() }, 800)
+    const timer = setInterval(() => { void refresh(undefined, { background: true }) }, 800)
     return () => clearInterval(timer)
   }, [readOnly, state?.state, refresh, signInRequired])
 
