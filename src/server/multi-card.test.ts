@@ -15,6 +15,7 @@ import { SqliteRunStore } from './store/sqlite-run-store'
 import { SqliteReceiptStore } from './store/sqlite-receipt-store'
 import type { OutboxDispatcher } from './outbox'
 import { loginOperator, OPERATOR_COOKIE_NAME, resetSessionsForTests, sha256Hex } from './auth'
+import { canResetResolvedBridgeRun, consolePollIntervalMs } from '../../app/console-lifecycle'
 
 const PRINCIPAL = { principal: 'machine:chopin-bridge', credentialRef: 'machine-token-0123456789abcdef' }
 const CHANNEL = { sessionReference: 'op-session-deadbeefdeadbeef', authEventRef: 'op-passcode-login:2026-12-01T00:00:00.000Z' }
@@ -659,5 +660,154 @@ test('HTTP routes support multi-card intake, ?run= selection, artifact isolation
     resetSessionsForTests()
     process.env = saved
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('consolePollIntervalMs keeps polling in ready state for external bridge intake and in multi-card sessions', () => {
+  // Unauthenticated private-local sign-in screen never polls /api/state.
+  assert.equal(consolePollIntervalMs({ signInRequired: true, readOnly: true, state: undefined }), null)
+  assert.equal(consolePollIntervalMs({ signInRequired: true, readOnly: false, state: 'ready', multiCardBridge: true }), null)
+
+  // Visitors in watch mode always poll every 2000ms.
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: true, state: 'ready' }), 2000)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: true, state: 'decision_required' }), 2000)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: true, state: 'completed' }), 2000)
+
+  // Signed-in operators poll fast during active transitions.
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'running' }), 800)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'resuming' }), 800)
+
+  // Signed-in operators poll in ready state in BOTH single-run and multi-card modes
+  // so arriving /api/external/decisions intakes appear without a manual page reload.
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'ready', multiCardBridge: false }), 2000)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'ready', multiCardBridge: true }), 2000)
+
+  // decision_required polls only when multi-card intake can enqueue additional cards.
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'decision_required', multiCardBridge: false, sessionCardCount: 1 }), null)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'decision_required', multiCardBridge: true, sessionCardCount: 1 }), 2000)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'decision_required', multiCardBridge: false, sessionCardCount: 2 }), 2000)
+
+  // completed polls when multiCardBridge is enabled because enqueueBridgeRun admits bridge cards alongside completed native runs.
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'completed', multiCardBridge: false }), null)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'completed', multiCardBridge: true }), 2000)
+  assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: 'blocked', multiCardBridge: true }), null)
+})
+
+test('canResetResolvedBridgeRun exposes reset only for authenticated resolved bridge runs and guards unresolved obligations', () => {
+  // Visitors, native runs, and non-resuming states never get the bridge-resuming reset control.
+  assert.equal(canResetResolvedBridgeRun(null), false)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: false, runKind: 'bridge', state: 'resuming', outbox: [{ status: 'confirmed' }],
+  }), false)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true, runKind: 'native', state: 'resuming', outbox: [{ status: 'confirmed' }],
+  }), false)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true, runKind: 'bridge', state: 'decision_required', outbox: [{ status: 'confirmed' }],
+  }), false)
+
+  // Empty or unresolved outbox ops stay blocked.
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true, runKind: 'bridge', state: 'resuming', outbox: [],
+  }), false)
+  for (const unresolvedStatus of ['pending', 'dispatched', 'unknown'] as const) {
+    assert.equal(canResetResolvedBridgeRun({
+      authenticated: true, runKind: 'bridge', state: 'resuming', outbox: [{ status: unresolvedStatus }],
+    }), false, `${unresolvedStatus} outbox op must not expose reset`)
+    assert.equal(canResetResolvedBridgeRun({
+      authenticated: true, runKind: 'bridge', state: 'resuming', outbox: [{ status: 'confirmed' }, { status: unresolvedStatus }],
+    }), false, `mixed confirmed + ${unresolvedStatus} must not expose reset`)
+  }
+
+  // Single-run bridge with confirmed or terminally failed delivery exposes reset.
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true, runKind: 'bridge', state: 'resuming', outbox: [{ status: 'confirmed' }],
+  }), true)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true, runKind: 'bridge', state: 'resuming', outbox: [{ status: 'failed' }],
+  }), true)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true, runKind: 'bridge', state: 'resuming', outbox: [{ status: 'confirmed' }, { status: 'failed' }],
+  }), true)
+
+  // Multi-card sessions require EVERY card in the session to be decided and resolved.
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true,
+    runKind: 'bridge',
+    state: 'resuming',
+    outbox: [{ status: 'confirmed' }],
+    sessionCards: [
+      { runKind: 'bridge', state: 'resuming', outboxStatus: 'confirmed' },
+      { runKind: 'bridge', state: 'decision_required', outboxStatus: 'none' },
+    ],
+  }), false)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true,
+    runKind: 'bridge',
+    state: 'resuming',
+    outbox: [{ status: 'confirmed' }],
+    sessionCards: [
+      { runKind: 'bridge', state: 'resuming', outboxStatus: 'confirmed' },
+      { runKind: 'bridge', state: 'resuming', outboxStatus: 'unknown' },
+    ],
+  }), false)
+  assert.equal(canResetResolvedBridgeRun({
+    authenticated: true,
+    runKind: 'bridge',
+    state: 'resuming',
+    outbox: [{ status: 'confirmed' }],
+    sessionCards: [
+      { runKind: 'bridge', state: 'resuming', outboxStatus: 'confirmed' },
+      { runKind: 'bridge', state: 'resuming', outboxStatus: 'failed' },
+    ],
+  }), true)
+})
+
+test('single-run resolved bridge lifecycle: confirmed and failed deliveries unlock reset while unresolved ops stay guarded', async () => {
+  const { engine, dir } = freshEngine({ multiCardBridge: false })
+  try {
+    // Cycle 1: confirmed delivery -> reset clears the active bridge run -> next intake succeeds.
+    const r1 = await engine.startBridgeRun(cardEnvelope(1), PRINCIPAL)
+    assert.ok(r1.ok)
+    assert.equal((await engine.submitDecision('approve', 'ship it', 'sr-1', CHANNEL, r1.runId)).ok, true)
+
+    const pendingState = await engine.getState()
+    assert.equal(pendingState.state, 'resuming')
+    assert.equal(canResetResolvedBridgeRun({ ...pendingState, authenticated: true }), false)
+    await assert.rejects(engine.reset(), /BRIDGE_OPS_UNRESOLVED/)
+
+    const confirmed = await engine.dispatchBridgeOps(r1.runId, confirmingDispatcher())
+    assert.equal(confirmed.ok, true)
+    const confirmedState = await engine.getState()
+    assert.equal(confirmedState.state, 'resuming')
+    assert.equal(canResetResolvedBridgeRun({ ...confirmedState, authenticated: true }), true)
+
+    // Before reset, single-run intake is blocked by ACTIVE_RUN_EXISTS.
+    const blockedNext = await engine.startBridgeRun(cardEnvelope(2), PRINCIPAL)
+    assert.deepEqual(blockedNext, { ok: false, error: 'ACTIVE_RUN_EXISTS' })
+
+    // After reset, console returns to ready (which keeps polling) and accepts the next bridge request.
+    await engine.reset()
+    const readyState = await engine.getState()
+    assert.equal(readyState.state, 'ready')
+    assert.equal(consolePollIntervalMs({ signInRequired: false, readOnly: false, state: readyState.state, multiCardBridge: false }), 2000)
+
+    // Cycle 2: terminally failed delivery also unlocks reset and unblocks subsequent intakes.
+    const r2 = await engine.startBridgeRun(cardEnvelope(2), PRINCIPAL)
+    assert.ok(r2.ok)
+    assert.equal((await engine.submitDecision('defer', 'wait for follow-up', 'sr-2', CHANNEL, r2.runId)).ok, true)
+    const failingDispatcher: OutboxDispatcher = async () => ({ kind: 'failed', error: 'UPSTREAM_REJECTED' })
+    await engine.dispatchBridgeOps(r2.runId, failingDispatcher)
+    const failedState = await engine.getState()
+    assert.equal(failedState.state, 'resuming')
+    assert.equal(failedState.outbox[0]?.status, 'failed')
+    assert.equal(canResetResolvedBridgeRun({ ...failedState, authenticated: true }), true)
+
+    await engine.reset()
+    assert.equal((await engine.getState()).state, 'ready')
+    const r3 = await engine.startBridgeRun(cardEnvelope(3), PRINCIPAL)
+    assert.ok(r3.ok)
+  } finally {
+    await cleanup(dir, engine)
   }
 })
