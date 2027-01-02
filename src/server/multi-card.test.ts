@@ -922,6 +922,34 @@ test('snapshot-conditional archive rejects newly admitted or reopened undecided 
     assert.deepEqual(resetExpectedRunIds(bridgeState), [b1.runId])
     await engine.reset({ expectedRunIds: resetExpectedRunIds(bridgeState) })
     assert.equal((await engine.getState()).state, 'ready')
+
+    // 5. Disabling multiCardBridge while >1 unarchived bridge runs exist keeps all cards
+    // visible, decidable, and archivable via expectedRunIds (never wedging with SESSION_CHANGED)
+    // while still refusing new intakes with ACTIVE_RUN_EXISTS.
+    const m1 = await engine.startBridgeRun(cardEnvelope(5), PRINCIPAL)
+    const m2 = await engine.startBridgeRun(cardEnvelope(6), PRINCIPAL)
+    assert.ok(m1.ok && m2.ok)
+
+    const singleModeEngine = new ConsoleEngine('multi-tenant', {
+      runs: new SqliteRunStore(dir),
+      receipts: new SqliteReceiptStore(path.join(dir, 'consumption.db')),
+      multiCardBridge: false,
+    })
+    try {
+      assert.deepEqual(await singleModeEngine.startBridgeRun(cardEnvelope(7), PRINCIPAL), { ok: false, error: 'ACTIVE_RUN_EXISTS' })
+      const downgradedState = await singleModeEngine.getState()
+      assert.deepEqual(downgradedState.sessionCards.map(c => c.runId), [m1.runId, m2.runId])
+      assert.equal((await singleModeEngine.submitDecision('approve', 'm1 ok', 'snap-m1', CHANNEL, m1.runId)).ok, true)
+      assert.equal((await singleModeEngine.submitDecision('defer', 'm2 defer', 'snap-m2', CHANNEL, m2.runId)).ok, true)
+      assert.equal((await singleModeEngine.dispatchBridgeOps(m1.runId, confirmingDispatcher())).ok, true)
+      assert.equal((await singleModeEngine.dispatchBridgeOps(m2.runId, confirmingDispatcher())).ok, true)
+      const resolvedDowngraded = await singleModeEngine.getState()
+      assert.deepEqual(resetExpectedRunIds(resolvedDowngraded), [m1.runId, m2.runId])
+      await singleModeEngine.reset({ expectedRunIds: resetExpectedRunIds(resolvedDowngraded) })
+      assert.equal((await singleModeEngine.getState()).state, 'ready')
+    } finally {
+      await singleModeEngine.close().catch(() => {})
+    }
   } finally {
     await cleanup(dir, engine)
   }

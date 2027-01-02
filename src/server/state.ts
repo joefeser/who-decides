@@ -1042,12 +1042,16 @@ export class ConsoleEngine {
 
   /** Filters non-archived rows to the current review session so historical
    * unarchived completed native runs never leak into a subsequent bridge
-   * session or create a spurious multi-card switcher in single-run mode. */
+   * session or create a spurious multi-card switcher in single-run mode.
+   * When multiple unarchived bridge runs already exist (for example after
+   * disabling WD_BRIDGE_MULTI_CARD across a restart), keep all of them
+   * visible so every card remains decidable and included in expectedRunIds
+   * while single-run intake enforcement stays in startBridgeRun(). */
   private sessionRuns(activeRuns: RunRow[]): RunRow[] {
     if (activeRuns.length <= 1) return activeRuns
     const bridgeRuns = activeRuns.filter(r => r.run_kind === 'bridge')
     if (bridgeRuns.length > 0) {
-      return this.multiCardBridge ? bridgeRuns : [bridgeRuns[bridgeRuns.length - 1]]
+      return bridgeRuns
     }
     return [activeRuns[activeRuns.length - 1]]
   }
