@@ -56,7 +56,8 @@ function isResolvedOutboxStatus(status: string): boolean {
  * In a multi-card session, `DELETE /api/state` archives all active tenant runs
  * atomically, so reset is exposed only once no card is still awaiting decision
  * or carrying unresolved (`pending` / `dispatched` / `unknown`) outbox ops.
- * The server's transactional `BRIDGE_OPS_UNRESOLVED` guard remains authoritative. */
+ * The server's transactional `SESSION_CHANGED` (snapshot `expectedRunIds`) and
+ * `BRIDGE_OPS_UNRESOLVED` guards remain authoritative. */
 export function canResetResolvedBridgeRun(state: BridgeResetCandidate | null | undefined): boolean {
   if (!state || !state.authenticated) return false
   if (state.runKind !== 'bridge' || state.state !== 'resuming') return false
@@ -72,4 +73,17 @@ export function canResetResolvedBridgeRun(state: BridgeResetCandidate | null | u
     ))
   }
   return true
+}
+
+/** Captures the active run IDs displayed by the current console snapshot so
+ * `DELETE /api/state` can reject archiving with `SESSION_CHANGED` if a new
+ * external bridge request or reopened cycle arrived after the last poll. */
+export function resetExpectedRunIds(
+  state: { runId?: string | null, sessionCards?: ReadonlyArray<{ runId: string }> } | null | undefined,
+): string[] | undefined {
+  if (!state) return undefined
+  if (state.sessionCards && state.sessionCards.length > 0) {
+    return state.sessionCards.map(card => card.runId)
+  }
+  return state.runId ? [state.runId] : []
 }

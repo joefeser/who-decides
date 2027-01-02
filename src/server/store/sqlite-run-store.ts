@@ -17,7 +17,7 @@ import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import { coordinationKeyFromEnvelopeJson } from './store'
-import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
+import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, ArchiveTenantRunsOptions, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 const WAL_RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4))
 
@@ -403,8 +403,24 @@ export class SqliteRunStore implements RunStore {
     this.db.prepare('UPDATE runs SET replay_json = ? WHERE id = ? AND archived = 0').run(replayJson, runId)
   }
 
-  async archiveTenantRuns(tenantId: string): Promise<void> {
+  async archiveTenantRuns(tenantId: string, options?: ArchiveTenantRunsOptions): Promise<void> {
     this.db.transaction(() => {
+      // Snapshot-conditional archive guard: when the caller supplies the active
+      // run IDs it observed, fail closed if a newly admitted external bridge
+      // card, reopened cycle, or non-completed native run is present outside
+      // that snapshot so it is never silently archived without human review.
+      // Completed historical native runs hidden behind a bridge session are
+      // excluded from this mismatch check so archiving a resolved bridge
+      // session after an earlier native demo run still succeeds cleanly.
+      if (options?.expectedRunIds !== undefined) {
+        const expected = new Set(options.expectedRunIds)
+        const activeRows = this.db
+          .prepare("SELECT id FROM runs WHERE tenant_id = ? AND archived = 0 AND (run_kind = 'bridge' OR state != 'completed')")
+          .all(tenantId) as Array<{ id: string }>
+        if (activeRows.some(row => !expected.has(row.id))) {
+          throw new Error('SESSION_CHANGED')
+        }
+      }
       // A resuming AgentCore run blocks reset only while its confirmation
       // artifact exists: a run stuck resuming with NO agent-resume artifact
       // (dispatch hung, or the confirmation could not be persisted through

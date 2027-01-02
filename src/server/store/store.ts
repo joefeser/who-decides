@@ -115,6 +115,13 @@ export type EnqueueBridgeRunResult =
   | { ok: true, run: RunRow }
   | { ok: false, error: 'ACTIVE_RUN_EXISTS' | 'DUPLICATE_BRIDGE_CARD' | 'BRIDGE_QUEUE_FULL' }
 
+export type ArchiveTenantRunsOptions = {
+  /** Snapshot of active run IDs observed by the caller. When provided,
+   * archiving fails closed with `SESSION_CHANGED` if any live unarchived
+   * bridge run or non-completed native run is missing from this snapshot. */
+  expectedRunIds?: readonly string[]
+}
+
 export type StoredArtifact = {
   runId: string
   tenantId: string
@@ -204,7 +211,7 @@ export interface RunStore {
   getRunRow(runId: string): Promise<FullRunRow | undefined>
   getArtifactJson(runId: string, name: string): Promise<string | undefined>
   persistReplayProbe(runId: string, replayJson: string): Promise<void>
-  archiveTenantRuns(tenantId: string): Promise<void>
+  archiveTenantRuns(tenantId: string, options?: ArchiveTenantRunsOptions): Promise<void>
   /** Retracts a run still in the provisioning state — the state machine,
    * not artifact-existence guessing, decides (a concurrent repair flips the
    * run to running via markProvisioned first and survives retraction). */

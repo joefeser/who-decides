@@ -429,6 +429,12 @@ if (WD_TEST_PG_URL) {
       assert.deepEqual(after.map(r => r.id).sort(), [c2.id, reopened.id].sort())
       assert.equal(Number((await store.getRunRow(c1.id))?.archived), 1)
 
+      // Snapshot-conditional archive rejects when a newly admitted/reopened bridge card is outside expectedRunIds.
+      await assert.rejects(store.archiveTenantRuns(tenant, { expectedRunIds: [c1.id, c2.id] }), /SESSION_CHANGED/)
+      assert.deepEqual((await store.listActiveRuns(tenant)).map(r => r.id).sort(), [c2.id, reopened.id].sort())
+      await store.archiveTenantRuns(tenant, { expectedRunIds: [c2.id, reopened.id] })
+      assert.deepEqual(await store.listActiveRuns(tenant), [])
+
       // Legacy NULL-key bridge row is backfilled from its persisted decision-request artifact before duplicate check.
       const legacyTenant = randomUUID()
       const legacy = { ...candidate(legacyTenant), runKind: 'bridge' as const, invocationA: null, coordinationKey: null }
