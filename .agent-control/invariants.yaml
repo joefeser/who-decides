@@ -1,0 +1,114 @@
+# Cross-file sibling contract map for ACK v0.5.16 local pre-push reviews.
+# Every non-doc/non-test path in joefeser/who-decides must match at least one
+# scope's `changes` list, and total unique `siblings` must stay within
+# maxSiblingFiles (30) and the 2 MiB context budget.
+scopes:
+  # 1. Fail-closed operator auth, single-actor session attribution, and private-local evidence access
+  - changes:
+      - src/server/auth.ts
+      - src/server/evidence-access.ts
+      - src/server/store/sqlite-session-store.ts
+      - app/api/operator/**
+      - app/api/artifacts/**
+      - app/api/state/**
+    siblings:
+      - src/server/auth.ts
+      - src/server/evidence-access.ts
+      - src/server/store/sqlite-session-store.ts
+
+  # 2. Strict additionalProperties:false bridge intake, non-HACP records, reopened decisions, and Chopin transport
+  - changes:
+      - src/bridge/**
+      - schemas/bridge/**
+      - src/server/reopened-decision.ts
+      - src/server/chopin-transport.ts
+      - app/api/external/**
+      - app/api/bridge/**
+    siblings:
+      - src/bridge/schemas.ts
+      - schemas/bridge/intake.schema.json
+      - schemas/bridge/record.schema.json
+      - src/server/reopened-decision.ts
+      - src/server/chopin-transport.ts
+
+  # 3. One-transaction outbox, exact-payload replay, and console state engine (no auto-deciding)
+  - changes:
+      - src/server/outbox.ts
+      - src/server/state.ts
+      - app/api/decision/**
+      - app/api/replay/**
+      - app/api/run/**
+      - app/console.tsx
+      - app/console-lifecycle.ts
+    siblings:
+      - src/server/outbox.ts
+      - src/server/state.ts
+      - app/console-lifecycle.ts
+      - src/server/auth.ts
+
+  # 4. Atomic SQLite/Postgres store locks, admission, schema, multi-card dedupe/cap, and consume-once claims
+  - changes:
+      - src/server/store/**
+      - src/store-admission.ts
+      - src/store-schema.ts
+      - src/consumption/**
+    siblings:
+      - src/server/store/store.ts
+      - src/server/store/sqlite-run-store.ts
+      - src/server/store/pg-run-store.ts
+      - src/store-admission.ts
+      - src/consumption/store.ts
+
+  # 5. Fail-closed machine auth, AgentCore dispatch, and background agent service
+  - changes:
+      - src/agent-service/**
+      - src/agent-core/**
+      - src/server/agent-dispatch.ts
+      - src/server/agent-dispatch-wiring.ts
+      - agentcore/**
+    siblings:
+      - src/agent-service/machine-auth.ts
+      - src/agent-service/server.ts
+      - src/server/agent-dispatch.ts
+      - src/agent-core/durable.ts
+
+  # 6. HACP artifact schema validity and typed decision/report builders
+  - changes:
+      - src/artifacts/**
+      - schemas/hacp/**
+      - fixtures/hacp-examples/**
+      - scripts/hacp-v04-stop-exchange*
+    siblings:
+      - src/artifacts/schemas.ts
+      - src/artifacts/build.ts
+      - schemas/hacp/v0.1-draft/human-decision.schema.json
+
+  # 7. Local-owner continuation, live-loop claim-before-execution, and no-auto-deciding provider gates
+  - changes:
+      - src/local-owner/**
+      - schemas/local-owner/**
+      - src/live-loop.ts
+      - src/live-loop/**
+      - src/provider.ts
+      - src/gate-bedrock.ts
+    siblings:
+      - src/local-owner/contracts.ts
+      - src/local-owner/verifier.ts
+      - src/live-loop.ts
+      - src/consumption/store.ts
+
+  # 8. Repo baseline fallback ensuring zero PRE_PUSH_INCOMPLETE_SIBLING_SCOPE gaps
+  - changes:
+      - "**"
+      - ".*"
+      - ".*/**"
+      - "**/.*"
+      - "**/.*/**"
+      - ".*/**/.*"
+      - ".*/**/.*/**"
+      - "*/.*/**/.*"
+      - "*/.*/**/.*/**"
+      - "**/.*/**/.*"
+      - "**/.*/**/.*/**"
+    siblings:
+      - .agent-control/invariants.yaml

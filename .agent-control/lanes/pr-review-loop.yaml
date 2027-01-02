@@ -1,8 +1,9 @@
 # ACK PR-loop lane for joefeser/who-decides.
 # The v0.2 policy adds only `dev` as the development/owner-handoff target.
+# v0.3 opts into ACK >=0.5.16 3-tier localPrePush and invariants.yaml.
 # `main`, `master`, and release branches remain human-mediated.
 agentControl:
-  requiredVersion: ">=0.5.12 <0.6.0"
+  requiredVersion: ">=0.5.16 <0.6.0"
   channel: stable
   allowPrerelease: false
   requiredCapabilities:
@@ -14,10 +15,12 @@ agentControl:
     - onboardExplain
     - onboardWorkerPrompt
     - releaseProvenance
+    - localPrePushReview
+    - localRemediationHistory
 
 lane:
   id: joefeser-who-decides-pr-review-loop
-  version: 0.2.0
+  version: 0.3.0
   status: active
   description: Hackathon development PRs target dev; promotion to main remains a separate owner-mediated PR using merge commits, never squash.
 
@@ -111,3 +114,67 @@ prLoopPacket:
   ownerOverrideAutoMerge:
     enabled: false
     residualRiskCeiling: medium
+
+operationalNotes:
+  localPrePushBoundary: >
+    Explicit CLI rollout: run `agent-control review local pre-push --base
+    origin/<target> --execute` before pushing and `agent-control pr-loop
+    publish-local-history --repo joefeser/who-decides --pr <N> --base
+    origin/<target> --execute` after opening/updating the PR. `.githooks/pre-push`
+    remains intentionally unwired during the explicit CLI rollout phase.
+
+localPrePush:
+  enabled: true
+  maxRounds: 2
+  profiles:
+    deterministic:
+      reviewers: []
+    kiro-opus-xhigh:
+      reviewers:
+        - provider: kiro-local
+          model: claude-opus-5.5
+          effort: xhigh
+          timeoutSeconds: 480
+    agy-neon-high:
+      reviewers:
+        - provider: agy-local
+          model: gemini-4-neon-high
+          timeoutSeconds: 600
+  routing:
+    tier0MaxNonDocLinesExclusive: 0
+    tier0Profile: deterministic
+    tier1Profile: kiro-opus-xhigh
+    tier2Profile: agy-neon-high
+    highRiskTargets:
+      - main
+      - master
+      - release/**
+    riskGlobs:
+      - .agent-control/**
+      - .github/workflows/**
+      - app/api/**
+      - app/console.tsx
+      - app/console-lifecycle.ts
+      - src/server/**
+      - src/bridge/**
+      - src/agent-service/**
+      - src/agent-core/**
+      - src/consumption/**
+      - src/live-loop/**
+      - src/live-loop.ts
+      - src/local-owner/**
+      - src/artifacts/**
+      - src/store-admission.ts
+      - src/store-schema.ts
+      - src/provider.ts
+      - src/gate-bedrock.ts
+      - schemas/**
+      - scripts/**
+      - agentcore/**
+      - deploy/**
+      - Dockerfile
+      - package.json
+      - package-lock.json
+  context:
+    invariantsPath: .agent-control/invariants.yaml
+    maxSiblingFiles: 30

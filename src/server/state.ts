@@ -27,7 +27,7 @@ import { Outbox, buildAnswerOp } from './outbox'
 import type { OutboxDispatcher, OutboxOpOutcome } from './outbox'
 import { chopinTransportFromEnv } from './chopin-transport'
 import { bridgeCoordinationKey } from './store/store'
-import type { RunStore, RunRow, NewOutboxOp, OutboxOpRow } from './store/store'
+import type { RunStore, RunRow, ArchiveTenantRunsOptions, NewOutboxOp, OutboxOpRow } from './store/store'
 export { bridgeCoordinationKey }
 import { createDefaultRunStore, createDefaultReceiptStore } from './store/factory'
 import type { ReceiptStore } from './store/sqlite-receipt-store'
@@ -1127,18 +1127,17 @@ export class ConsoleEngine {
     return { runId: run.id, json: await this.runs.getArtifactJson(run.id, name) }
   }
 
-  async reset(): Promise<void> {
+  async reset(options?: ArchiveTenantRunsOptions): Promise<void> {
     await this.ready
     // In-flight resumes are protected in memory: their confirmation
     // artifact does not exist yet, and the durable artifact rule below
     // must not let a concurrent reset archive a live dispatch.
     if (this.inflightResumes.size > 0) throw new Error('DECISION_IN_PROGRESS')
-    // The unresolved-bridge-operation guard rides the store's archive
-    // transaction itself: a decision committing between a separate check
-    // and the archive would strand its outbound obligation. The store
-    // refuses BRIDGE_OPS_UNRESOLVED; the recoverable disposition is to
-    // dispatch (or let it resolve) first, then reset.
-    await this.runs.archiveTenantRuns(this.tenant)
+    // The snapshot-staleness (SESSION_CHANGED) and unresolved-bridge-operation
+    // guards ride the store's archive transaction itself: a newly admitted
+    // external card or a decision committing between a separate check and the
+    // archive must never be silently dropped or stranded behind RUN_CHANGED.
+    await this.runs.archiveTenantRuns(this.tenant, options)
   }
 
   async close(): Promise<void> {
