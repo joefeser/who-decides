@@ -27,7 +27,7 @@ import { Outbox, buildAnswerOp } from './outbox'
 import type { OutboxDispatcher, OutboxOpOutcome } from './outbox'
 import { chopinTransportFromEnv } from './chopin-transport'
 import { bridgeCoordinationKey } from './store/store'
-import type { RunStore, RunRow, NewOutboxOp, OutboxOpRow } from './store/store'
+import type { RunStore, RunRow, ArchiveTenantRunsOptions, NewOutboxOp, OutboxOpRow } from './store/store'
 export { bridgeCoordinationKey }
 import { createDefaultRunStore, createDefaultReceiptStore } from './store/factory'
 import type { ReceiptStore } from './store/sqlite-receipt-store'
@@ -1042,12 +1042,16 @@ export class ConsoleEngine {
 
   /** Filters non-archived rows to the current review session so historical
    * unarchived completed native runs never leak into a subsequent bridge
-   * session or create a spurious multi-card switcher in single-run mode. */
+   * session or create a spurious multi-card switcher in single-run mode.
+   * When multiple unarchived bridge runs already exist (for example after
+   * disabling WD_BRIDGE_MULTI_CARD across a restart), keep all of them
+   * visible so every card remains decidable and included in expectedRunIds
+   * while single-run intake enforcement stays in startBridgeRun(). */
   private sessionRuns(activeRuns: RunRow[]): RunRow[] {
     if (activeRuns.length <= 1) return activeRuns
     const bridgeRuns = activeRuns.filter(r => r.run_kind === 'bridge')
     if (bridgeRuns.length > 0) {
-      return this.multiCardBridge ? bridgeRuns : [bridgeRuns[bridgeRuns.length - 1]]
+      return bridgeRuns
     }
     return [activeRuns[activeRuns.length - 1]]
   }
@@ -1127,18 +1131,17 @@ export class ConsoleEngine {
     return { runId: run.id, json: await this.runs.getArtifactJson(run.id, name) }
   }
 
-  async reset(): Promise<void> {
+  async reset(options?: ArchiveTenantRunsOptions): Promise<void> {
     await this.ready
     // In-flight resumes are protected in memory: their confirmation
     // artifact does not exist yet, and the durable artifact rule below
     // must not let a concurrent reset archive a live dispatch.
     if (this.inflightResumes.size > 0) throw new Error('DECISION_IN_PROGRESS')
-    // The unresolved-bridge-operation guard rides the store's archive
-    // transaction itself: a decision committing between a separate check
-    // and the archive would strand its outbound obligation. The store
-    // refuses BRIDGE_OPS_UNRESOLVED; the recoverable disposition is to
-    // dispatch (or let it resolve) first, then reset.
-    await this.runs.archiveTenantRuns(this.tenant)
+    // The snapshot-staleness (SESSION_CHANGED) and unresolved-bridge-operation
+    // guards ride the store's archive transaction itself: a newly admitted
+    // external card or a decision committing between a separate check and the
+    // archive must never be silently dropped or stranded behind RUN_CHANGED.
+    await this.runs.archiveTenantRuns(this.tenant, options)
   }
 
   async close(): Promise<void> {

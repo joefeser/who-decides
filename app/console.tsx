@@ -9,7 +9,7 @@
  * panel. The server decides (`authenticated` on /api/state); the browser never
  * stores tokens (cookie only, same-origin fetch). */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { canResetResolvedBridgeRun, consolePollIntervalMs } from './console-lifecycle'
+import { canResetResolvedBridgeRun, consolePollIntervalMs, resetExpectedRunIds } from './console-lifecycle'
 import { ThemeToggle } from './theme-toggle'
 
 type Milestone = { label: string, detail: string, at: string }
@@ -538,7 +538,16 @@ export default function Console({ initialPrivateLocal = false }: { initialPrivat
     setResetting(true)
     setError(null)
     try {
-      const response = await fetch('/api/state', { method: 'DELETE' }).catch(() => null)
+      const expectedRunIds = resetExpectedRunIds(state)
+      const response = await fetch('/api/state', {
+        method: 'DELETE',
+        ...(expectedRunIds !== undefined
+          ? {
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ expectedRunIds }),
+            }
+          : {}),
+      }).catch(() => null)
       if (!response?.ok) {
         if (response?.status === 401) {
           await refresh()

@@ -42,8 +42,39 @@ export async function DELETE(request: NextRequest) {
   if (!(await requireOperator(request))) {
     return NextResponse.json({ ok: false, error: 'OPERATOR_AUTH_REQUIRED' }, { status: 401 })
   }
+  let rawBody: string
   try {
-    await engine.reset()
+    rawBody = await request.text()
+  } catch {
+    return NextResponse.json({ ok: false, error: 'INVALID_RESET_REQUEST' }, { status: 400 })
+  }
+  let options: { expectedRunIds?: string[] } | undefined
+  if (rawBody.trim().length > 0) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawBody)
+    } catch {
+      return NextResponse.json({ ok: false, error: 'INVALID_RESET_REQUEST' }, { status: 400 })
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return NextResponse.json({ ok: false, error: 'INVALID_RESET_REQUEST' }, { status: 400 })
+    }
+    const keys = Object.keys(parsed)
+    if (keys.length !== 1 || keys[0] !== 'expectedRunIds') {
+      return NextResponse.json({ ok: false, error: 'INVALID_RESET_REQUEST' }, { status: 400 })
+    }
+    const candidate = (parsed as { expectedRunIds?: unknown }).expectedRunIds
+    if (
+      !Array.isArray(candidate)
+      || candidate.length > 1024
+      || !candidate.every(id => typeof id === 'string' && id.trim().length > 0 && id.length <= 128)
+    ) {
+      return NextResponse.json({ ok: false, error: 'INVALID_EXPECTED_RUN_IDS' }, { status: 400 })
+    }
+    options = { expectedRunIds: candidate }
+  }
+  try {
+    await engine.reset(options)
     return NextResponse.json({ ok: true })
   } catch (error) {
     return NextResponse.json({ ok: false, error: error instanceof Error ? error.message : 'RESET_FAILED' }, { status: 409 })
