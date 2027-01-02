@@ -15,7 +15,7 @@ import { SqliteRunStore } from './store/sqlite-run-store'
 import { SqliteReceiptStore } from './store/sqlite-receipt-store'
 import type { OutboxDispatcher } from './outbox'
 import { loginOperator, OPERATOR_COOKIE_NAME, resetSessionsForTests, sha256Hex } from './auth'
-import { canResetResolvedBridgeRun, consolePollIntervalMs } from '../../app/console-lifecycle'
+import { canResetResolvedBridgeRun, consolePollIntervalMs, resetExpectedRunIds } from '../../app/console-lifecycle'
 
 const PRINCIPAL = { principal: 'machine:chopin-bridge', credentialRef: 'machine-token-0123456789abcdef' }
 const CHANNEL = { sessionReference: 'op-session-deadbeefdeadbeef', authEventRef: 'op-passcode-login:2026-12-01T00:00:00.000Z' }
@@ -809,5 +809,209 @@ test('single-run resolved bridge lifecycle: confirmed and failed deliveries unlo
     assert.ok(r3.ok)
   } finally {
     await cleanup(dir, engine)
+  }
+})
+
+test('resetExpectedRunIds captures displayed session cards or single active run ID', () => {
+  assert.equal(resetExpectedRunIds(null), undefined)
+  assert.equal(resetExpectedRunIds(undefined), undefined)
+  assert.deepEqual(resetExpectedRunIds({ runId: '', sessionCards: [] }), [])
+  assert.deepEqual(resetExpectedRunIds({ runId: 'run-1', sessionCards: [] }), ['run-1'])
+  assert.deepEqual(resetExpectedRunIds({
+    runId: 'run-1',
+    sessionCards: [{ runId: 'run-1' }, { runId: 'run-2' }],
+  }), ['run-1', 'run-2'])
+})
+
+test('snapshot-conditional archive rejects newly admitted or reopened undecided bridge cards and tolerates historical completed native runs', async () => {
+  const committedAtIso = '2026-12-01T12:00:00.000Z'
+  const reopenRev = 10
+  let reopenActive = false
+  const reader = async () => ({
+    decisions: [{
+      id: 'card-2',
+      status: reopenActive ? 'reopened' : 'answered',
+      revision: reopenRev,
+      previous: { choices: ['approve'], by: 'bridge', at: committedAtIso },
+      questions: [{ id: 'card-2', question: 'Card #2 reopened?', multiple: false, options: [{ id: 'approve', label: 'Approve' }, { id: 'defer', label: 'Defer' }] }],
+    }],
+  })
+  const { engine, dir } = freshEngine({ multiCardBridge: true, bridgeReader: reader })
+  try {
+    // 1. Multi-card session: decide & confirm c1 and c2, snapshot their runIds.
+    const c1 = await engine.startBridgeRun(cardEnvelope(1), PRINCIPAL)
+    const c2 = await engine.startBridgeRun(cardEnvelope(2), PRINCIPAL)
+    assert.ok(c1.ok && c2.ok)
+    assert.equal((await engine.submitDecision('approve', 'c1 ok', 'snap-k1', CHANNEL, c1.runId)).ok, true)
+    assert.equal((await engine.submitDecision('approve', 'c2 ok', 'snap-k2', CHANNEL, c2.runId)).ok, true)
+    assert.equal((await engine.dispatchBridgeOps(c1.runId, confirmingDispatcher())).ok, true)
+    assert.equal((await engine.dispatchBridgeOps(c2.runId, confirmingDispatcher())).ok, true)
+
+    const snapshotBeforeC3 = await engine.getState()
+    const expectedBeforeC3 = resetExpectedRunIds(snapshotBeforeC3)
+    assert.deepEqual(expectedBeforeC3, [c1.runId, c2.runId])
+
+    // 2. A new external request (c3) arrives after the browser snapshot -> archive MUST fail closed.
+    const c3 = await engine.startBridgeRun(cardEnvelope(3), PRINCIPAL)
+    assert.ok(c3.ok)
+    await assert.rejects(engine.reset({ expectedRunIds: expectedBeforeC3 }), /SESSION_CHANGED/)
+
+    // Undecided c3 and sibling cards must all remain unarchived in the review queue.
+    const afterRejected = await engine.getState()
+    assert.deepEqual(afterRejected.sessionCards.map(c => c.runId), [c1.runId, c2.runId, c3.runId])
+    assert.equal(afterRejected.sessionCards.find(c => c.runId === c3.runId)?.state, 'decision_required')
+
+    // 3. Decide & confirm c3, then reopen c2 after taking the 3-card snapshot -> stale snapshot MUST fail closed.
+    assert.equal((await engine.submitDecision('defer', 'c3 defer', 'snap-k3', CHANNEL, c3.runId)).ok, true)
+    assert.equal((await engine.dispatchBridgeOps(c3.runId, confirmingDispatcher())).ok, true)
+    const snapshotBeforeReopen = resetExpectedRunIds(await engine.getState())
+    assert.deepEqual(snapshotBeforeReopen, [c1.runId, c2.runId, c3.runId])
+
+    reopenActive = true
+    const reopened = await engine.observeReopenedDecision(c2.runId)
+    assert.ok(reopened.ok)
+    await assert.rejects(engine.reset({ expectedRunIds: snapshotBeforeReopen }), /SESSION_CHANGED/)
+
+    // Decide & confirm the reopened card, then archive with the fresh snapshot.
+    assert.equal((await engine.submitDecision('approve', 'reopened ok', 'snap-k2-r', CHANNEL, reopened.runId)).ok, true)
+    assert.equal((await engine.dispatchBridgeOps(reopened.runId, confirmingDispatcher())).ok, true)
+    const freshSnapshot = resetExpectedRunIds(await engine.getState())
+    assert.deepEqual(freshSnapshot, [c1.runId, c3.runId, reopened.runId])
+    await engine.reset({ expectedRunIds: freshSnapshot })
+    assert.equal((await engine.getState()).state, 'ready')
+
+    // 4. Historical completed native run alongside a resolved bridge card must not trigger a false SESSION_CHANGED.
+    const nativeRun = await engine.startRun()
+    const nativeState = await engine.getState()
+    if (nativeState.state === 'running') {
+      // Directly mark native run completed in SQLite for deterministic test setup without waiting on timers.
+      const db = new Database(path.join(dir, 'state.db'))
+      db.prepare("UPDATE runs SET state = 'completed' WHERE id = ?").run(nativeRun.runId)
+      db.close()
+    }
+    const b1 = await engine.startBridgeRun(cardEnvelope(4), PRINCIPAL)
+    assert.ok(b1.ok)
+    assert.equal((await engine.submitDecision('approve', 'b1 ok', 'snap-b1', CHANNEL, b1.runId)).ok, true)
+    assert.equal((await engine.dispatchBridgeOps(b1.runId, confirmingDispatcher())).ok, true)
+
+    const bridgeState = await engine.getState()
+    assert.deepEqual(resetExpectedRunIds(bridgeState), [b1.runId])
+    await engine.reset({ expectedRunIds: resetExpectedRunIds(bridgeState) })
+    assert.equal((await engine.getState()).state, 'ready')
+  } finally {
+    await cleanup(dir, engine)
+  }
+})
+
+test('HTTP DELETE /api/state validates expectedRunIds and rejects stale snapshots when a new undecided card arrives', async () => {
+  const saved = { ...process.env }
+  const dir = mkdtempSync(path.join(tmpdir(), 'wd-delete-snapshot-'))
+  const bridgeToken = 'delete-snapshot-bridge-token-0123456789abcdef'
+  const bridgeHash = createHash('sha256').update(bridgeToken).digest('hex')
+  const passcode = 'delete-snapshot-operator-passcode'
+  process.env.WD_CONSOLE_DIR = dir
+  process.env.WD_BRIDGE_MULTI_CARD = '1'
+  process.env.WD_BRIDGE_MAX_ACTIVE_CARDS = '4'
+  process.env.WD_BRIDGE_TOKEN_HASH = bridgeHash
+  process.env.WD_OPERATOR_PASSCODE_HASH = sha256Hex(passcode)
+  delete process.env.WD_PROFILE
+  resetSessionsForTests()
+
+  const { default: singletonEngine } = await import('./state')
+  const { POST: postExternal } = await import('../../app/api/external/decisions/route')
+  const { GET: getState, DELETE: deleteState } = await import('../../app/api/state/route')
+  const { POST: postDecision } = await import('../../app/api/decision/route')
+
+  try {
+    await singletonEngine.reset().catch(() => {})
+    const login = await loginOperator(passcode)
+    assert.equal(login.ok, true)
+    if (!login.ok) throw new Error('login failed')
+    const cookie = `${OPERATOR_COOKIE_NAME}=${login.token}`
+
+    // Malformed payloads fail closed with 400.
+    const badJson = await deleteState(new Request('http://localhost:3100/api/state', {
+      method: 'DELETE',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: '{not-json',
+    }) as unknown as NextRequest)
+    assert.equal(badJson.status, 400)
+    assert.deepEqual(await badJson.json(), { ok: false, error: 'INVALID_RESET_REQUEST' })
+
+    const badIds = await deleteState(new Request('http://localhost:3100/api/state', {
+      method: 'DELETE',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRunIds: [''] }),
+    }) as unknown as NextRequest)
+    assert.equal(badIds.status, 400)
+    assert.deepEqual(await badIds.json(), { ok: false, error: 'INVALID_EXPECTED_RUN_IDS' })
+
+    // Admit card 1, decide & confirm it, capture browser snapshot.
+    const r1Res = await postExternal(new Request('http://localhost:3100/api/external/decisions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${bridgeToken}` },
+      body: JSON.stringify(cardEnvelope(101)),
+    }) as unknown as NextRequest)
+    assert.equal(r1Res.status, 201)
+    const { runId: runId1 } = await r1Res.json() as { runId: string }
+
+    const d1Res = await postDecision(new Request('http://localhost:3100/api/decision', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ runId: runId1, choice: 'approve', rationale: 'ok 1', idempotencyKey: 'http-snap-1' }),
+    }) as unknown as NextRequest)
+    assert.equal(d1Res.status, 200)
+    assert.equal((await singletonEngine.dispatchBridgeOps(runId1, confirmingDispatcher())).ok, true)
+
+    const snapshot1Res = await getState(new Request('http://localhost:3100/api/state', { headers: { cookie } }) as unknown as NextRequest)
+    const snapshot1 = await snapshot1Res.json() as { runId: string, sessionCards: Array<{ runId: string }> }
+    const expected1 = resetExpectedRunIds(snapshot1)
+    assert.deepEqual(expected1, [runId1])
+
+    // Card 2 arrives AFTER the browser snapshot and BEFORE the operator clicks archive.
+    const r2Res = await postExternal(new Request('http://localhost:3100/api/external/decisions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${bridgeToken}` },
+      body: JSON.stringify(cardEnvelope(102)),
+    }) as unknown as NextRequest)
+    assert.equal(r2Res.status, 201)
+    const { runId: runId2 } = await r2Res.json() as { runId: string }
+
+    // Stale snapshot DELETE MUST be rejected with 409 SESSION_CHANGED, leaving card 2 unarchived.
+    const staleDelete = await deleteState(new Request('http://localhost:3100/api/state', {
+      method: 'DELETE',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRunIds: expected1 }),
+    }) as unknown as NextRequest)
+    assert.equal(staleDelete.status, 409)
+    assert.deepEqual(await staleDelete.json(), { ok: false, error: 'SESSION_CHANGED' })
+
+    // Verify card 2 is still awaiting a human decision in GET /api/state.
+    const afterStaleRes = await getState(new Request('http://localhost:3100/api/state', { headers: { cookie } }) as unknown as NextRequest)
+    const afterStale = await afterStaleRes.json() as { sessionCards: Array<{ runId: string, state: string }> }
+    assert.deepEqual(afterStale.sessionCards.map(c => c.runId), [runId1, runId2])
+    assert.equal(afterStale.sessionCards.find(c => c.runId === runId2)?.state, 'decision_required')
+
+    // Decide & confirm card 2, then archive with the updated snapshot.
+    const d2Res = await postDecision(new Request('http://localhost:3100/api/decision', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ runId: runId2, choice: 'defer', rationale: 'defer 2', idempotencyKey: 'http-snap-2' }),
+    }) as unknown as NextRequest)
+    assert.equal(d2Res.status, 200)
+    assert.equal((await singletonEngine.dispatchBridgeOps(runId2, confirmingDispatcher())).ok, true)
+
+    const freshDelete = await deleteState(new Request('http://localhost:3100/api/state', {
+      method: 'DELETE',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRunIds: [runId1, runId2] }),
+    }) as unknown as NextRequest)
+    assert.equal(freshDelete.status, 200)
+    assert.deepEqual(await freshDelete.json(), { ok: true })
+  } finally {
+    await singletonEngine.reset().catch(() => {})
+    resetSessionsForTests()
+    process.env = saved
+    rmSync(dir, { recursive: true, force: true })
   }
 })

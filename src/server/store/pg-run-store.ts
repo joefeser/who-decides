@@ -21,7 +21,7 @@
 import type { Pool, PoolClient } from 'pg'
 import { createPostgresPool, withPostgresTransaction } from './pg-pool'
 import { coordinationKeyFromEnvelopeJson } from './store'
-import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
+import type { RunStore, RunRow, NewRun, EnqueueBridgeRunResult, ArchiveTenantRunsOptions, StoredArtifact, ArtifactRow, DecisionIntentRow, FullRunRow, NewOutboxOp, OutboxOpRow, OutboxOpStatus, OutboxAttemptPrior } from './store'
 
 /** Connection config: an explicit connectionString wins; otherwise the
  * WD_PG_URL / DATABASE_URL environment is used ONLY when the caller passed
@@ -477,7 +477,7 @@ export class PostgresRunStore implements RunStore {
     await this.pool.query('UPDATE runs SET replay_json = $1 WHERE id = $2 AND archived = 0', [replayJson, runId])
   }
 
-  async archiveTenantRuns(tenantId: string): Promise<void> {
+  async archiveTenantRuns(tenantId: string, options?: ArchiveTenantRunsOptions): Promise<void> {
     await this.withTx(async client => {
       // Mirrors the SQLite rule: a resuming AgentCore run blocks reset only
       // while its agent-resume confirmation artifact exists — a stuck run
@@ -489,7 +489,17 @@ export class PostgresRunStore implements RunStore {
       // locking live rows forces any in-flight decision transaction to finish
       // (or wait) before this archive checks outbox obligations.
       await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [LOCK_ENSURE_ACTIVE, tenantId])
-      await client.query('SELECT id FROM runs WHERE tenant_id = $1 AND archived = 0 FOR UPDATE', [tenantId])
+      const activeRows = await client.query<{ id: string, run_kind: string, state: string }>(
+        'SELECT id, run_kind, state FROM runs WHERE tenant_id = $1 AND archived = 0 FOR UPDATE',
+        [tenantId],
+      )
+      if (options?.expectedRunIds !== undefined) {
+        const expected = new Set(options.expectedRunIds)
+        const unexpected = activeRows.rows.some(
+          row => (row.run_kind === 'bridge' || row.state !== 'completed') && !expected.has(row.id),
+        )
+        if (unexpected) throw new Error('SESSION_CHANGED')
+      }
       const pending = await client.query(
         `SELECT 1 FROM runs r WHERE r.tenant_id = $1 AND r.archived = 0 AND r.decision_json IS NOT NULL
          AND (r.state = 'decision_required' OR (r.state = 'resuming' AND r.execution_mode = 'agentcore'
