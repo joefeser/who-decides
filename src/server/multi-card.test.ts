@@ -5,17 +5,38 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import Database from 'better-sqlite3'
 import type { NextRequest } from 'next/server'
-import { ConsoleEngine } from './state'
+import type { ConsoleEngine as ConsoleEngineType } from './state'
 import { SqliteRunStore } from './store/sqlite-run-store'
 import { SqliteReceiptStore } from './store/sqlite-receipt-store'
 import type { OutboxDispatcher } from './outbox'
-import { loginOperator, OPERATOR_COOKIE_NAME, resetSessionsForTests, sha256Hex } from './auth'
 import { canResetResolvedBridgeRun, consolePollIntervalMs, resetExpectedRunIds } from '../../app/console-lifecycle'
+
+// Bind WD_CONSOLE_DIR to a shared scratch directory BEFORE importing the
+// engine singleton or Next.js route modules so all HTTP tests use the same
+// live backing directory and never touch the repo workspace or an unlinked DB.
+const SAVED_CONSOLE_DIR = process.env.WD_CONSOLE_DIR
+const SINGLETON_DIR = mkdtempSync(path.join(tmpdir(), 'wd-multi-card-singleton-'))
+process.env.WD_CONSOLE_DIR = SINGLETON_DIR
+
+const { ConsoleEngine, default: singletonEngine } = await import('./state')
+const { loginOperator, OPERATOR_COOKIE_NAME, resetSessionsForTests, sha256Hex } = await import('./auth')
+const { POST: postExternal } = await import('../../app/api/external/decisions/route')
+const { GET: getState, DELETE: deleteState } = await import('../../app/api/state/route')
+const { GET: getArtifact } = await import('../../app/api/artifacts/[name]/route')
+const { POST: postDecision } = await import('../../app/api/decision/route')
+
+after(async () => {
+  resetSessionsForTests()
+  await singletonEngine.close().catch(() => {})
+  if (SAVED_CONSOLE_DIR === undefined) delete process.env.WD_CONSOLE_DIR
+  else process.env.WD_CONSOLE_DIR = SAVED_CONSOLE_DIR
+  rmSync(SINGLETON_DIR, { recursive: true, force: true })
+})
 
 const PRINCIPAL = { principal: 'machine:chopin-bridge', credentialRef: 'machine-token-0123456789abcdef' }
 const CHANNEL = { sessionReference: 'op-session-deadbeefdeadbeef', authEventRef: 'op-passcode-login:2026-12-01T00:00:00.000Z' }
@@ -85,11 +106,21 @@ function freshEngine(options?: {
   return { engine, dir }
 }
 
-async function cleanup(dir: string, ...engines: ConsoleEngine[]): Promise<void> {
+async function cleanup(dir: string, ...engines: ConsoleEngineType[]): Promise<void> {
   for (const engine of engines) {
     await engine.close().catch(() => {})
   }
   rmSync(dir, { recursive: true, force: true })
+}
+
+async function resetSingletonState(): Promise<void> {
+  const state = await singletonEngine.getState()
+  for (const card of state.sessionCards) {
+    if (card.runKind === 'bridge' && card.outboxStatus !== 'none' && card.outboxStatus !== 'confirmed' && card.outboxStatus !== 'failed') {
+      await singletonEngine.dispatchBridgeOps(card.runId, confirmingDispatcher())
+    }
+  }
+  await singletonEngine.reset()
 }
 
 test('single-run default mode still refuses a second distinct bridge card with ACTIVE_RUN_EXISTS', async () => {
@@ -518,23 +549,16 @@ test('reset fails closed with BRIDGE_OPS_UNRESOLVED if ANY card has unresolved o
 
 test('HTTP routes support multi-card intake, ?run= selection, artifact isolation, and single-cookie operator decisions', async () => {
   const saved = { ...process.env }
-  const dir = mkdtempSync(path.join(tmpdir(), 'wd-multi-card-routes-'))
   const bridgeToken = 'multi-card-bridge-token-0123456789abcdef'
   const bridgeHash = createHash('sha256').update(bridgeToken).digest('hex')
   const passcode = 'multi-card-operator-passcode'
-  process.env.WD_CONSOLE_DIR = dir
+  process.env.WD_CONSOLE_DIR = SINGLETON_DIR
   process.env.WD_BRIDGE_MULTI_CARD = '1'
   process.env.WD_BRIDGE_MAX_ACTIVE_CARDS = '4'
   process.env.WD_BRIDGE_TOKEN_HASH = bridgeHash
   process.env.WD_OPERATOR_PASSCODE_HASH = sha256Hex(passcode)
   delete process.env.WD_PROFILE
   resetSessionsForTests()
-
-  const { default: singletonEngine } = await import('./state')
-  const { POST: postExternal } = await import('../../app/api/external/decisions/route')
-  const { GET: getState, DELETE: deleteState } = await import('../../app/api/state/route')
-  const { GET: getArtifact } = await import('../../app/api/artifacts/[name]/route')
-  const { POST: postDecision } = await import('../../app/api/decision/route')
 
   const postCard = (body: unknown) => postExternal(new Request('http://localhost:3100/api/external/decisions', {
     method: 'POST',
@@ -544,7 +568,7 @@ test('HTTP routes support multi-card intake, ?run= selection, artifact isolation
 
   try {
     // Ensure a clean slate on the singleton engine before testing.
-    await singletonEngine.reset().catch(() => {})
+    await resetSingletonState()
 
     // Enqueue 4 distinct bridge cards through POST /api/external/decisions.
     const runIds: string[] = []
@@ -657,9 +681,9 @@ test('HTTP routes support multi-card intake, ?run= selection, artifact isolation
     }) as unknown as NextRequest)
     assert.equal(okReset.status, 200)
   } finally {
+    await resetSingletonState().catch(() => {})
     resetSessionsForTests()
     process.env = saved
-    rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -905,11 +929,10 @@ test('snapshot-conditional archive rejects newly admitted or reopened undecided 
 
 test('HTTP DELETE /api/state validates expectedRunIds and rejects stale snapshots when a new undecided card arrives', async () => {
   const saved = { ...process.env }
-  const dir = mkdtempSync(path.join(tmpdir(), 'wd-delete-snapshot-'))
   const bridgeToken = 'delete-snapshot-bridge-token-0123456789abcdef'
   const bridgeHash = createHash('sha256').update(bridgeToken).digest('hex')
   const passcode = 'delete-snapshot-operator-passcode'
-  process.env.WD_CONSOLE_DIR = dir
+  process.env.WD_CONSOLE_DIR = SINGLETON_DIR
   process.env.WD_BRIDGE_MULTI_CARD = '1'
   process.env.WD_BRIDGE_MAX_ACTIVE_CARDS = '4'
   process.env.WD_BRIDGE_TOKEN_HASH = bridgeHash
@@ -917,19 +940,14 @@ test('HTTP DELETE /api/state validates expectedRunIds and rejects stale snapshot
   delete process.env.WD_PROFILE
   resetSessionsForTests()
 
-  const { default: singletonEngine } = await import('./state')
-  const { POST: postExternal } = await import('../../app/api/external/decisions/route')
-  const { GET: getState, DELETE: deleteState } = await import('../../app/api/state/route')
-  const { POST: postDecision } = await import('../../app/api/decision/route')
-
   try {
-    await singletonEngine.reset().catch(() => {})
+    await resetSingletonState()
     const login = await loginOperator(passcode)
     assert.equal(login.ok, true)
     if (!login.ok) throw new Error('login failed')
     const cookie = `${OPERATOR_COOKIE_NAME}=${login.token}`
 
-    // Malformed payloads fail closed with 400.
+    // Malformed payloads, unrecognized keys, and unreadable request bodies fail closed with 400.
     const badJson = await deleteState(new Request('http://localhost:3100/api/state', {
       method: 'DELETE',
       headers: { cookie, 'content-type': 'application/json' },
@@ -937,6 +955,24 @@ test('HTTP DELETE /api/state validates expectedRunIds and rejects stale snapshot
     }) as unknown as NextRequest)
     assert.equal(badJson.status, 400)
     assert.deepEqual(await badJson.json(), { ok: false, error: 'INVALID_RESET_REQUEST' })
+
+    for (const invalidBody of [{}, { expectedRunId: ['run-1'] }, { expectedRunIds: ['run-1'], extra: true }]) {
+      const unknownKeys = await deleteState(new Request('http://localhost:3100/api/state', {
+        method: 'DELETE',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify(invalidBody),
+      }) as unknown as NextRequest)
+      assert.equal(unknownKeys.status, 400)
+      assert.deepEqual(await unknownKeys.json(), { ok: false, error: 'INVALID_RESET_REQUEST' })
+    }
+
+    const unreadableReq = {
+      headers: new Headers({ cookie, 'content-type': 'application/json' }),
+      text: () => Promise.reject(new Error('stream aborted')),
+    } as unknown as NextRequest
+    const unreadableRes = await deleteState(unreadableReq)
+    assert.equal(unreadableRes.status, 400)
+    assert.deepEqual(await unreadableRes.json(), { ok: false, error: 'INVALID_RESET_REQUEST' })
 
     const badIds = await deleteState(new Request('http://localhost:3100/api/state', {
       method: 'DELETE',
@@ -1009,9 +1045,8 @@ test('HTTP DELETE /api/state validates expectedRunIds and rejects stale snapshot
     assert.equal(freshDelete.status, 200)
     assert.deepEqual(await freshDelete.json(), { ok: true })
   } finally {
-    await singletonEngine.reset().catch(() => {})
+    await resetSingletonState().catch(() => {})
     resetSessionsForTests()
     process.env = saved
-    rmSync(dir, { recursive: true, force: true })
   }
 })
